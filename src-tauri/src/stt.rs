@@ -484,6 +484,30 @@ mod tests {
         assert!(find_repetition_loop(&"あ".repeat(MIN_SINGLE_CHAR_REPEATS)).is_some());
     }
 
+    /// しきい値を定数ではなくリテラルで固定する (design.md の数字と揃える)。
+    /// 定数を緩めても締めても、どこかが落ちるようにしてある。
+    #[test]
+    fn the_thresholds_match_the_design_note() {
+        // 1 文字: 7 回は通し、8 回で当たる。
+        assert_eq!(find_repetition_loop("ああああああああ"), Some((1, 8)));
+        assert_eq!(find_repetition_loop("あああああああ"), None);
+        // 2 文字: 7 回 (14 文字) は通し、8 回 (16 文字) で当たる。
+        assert_eq!(find_repetition_loop(&"ワン".repeat(7)), None);
+        assert_eq!(find_repetition_loop(&"ワン".repeat(8)), Some((2, 8)));
+        // 3 文字: 5 回 (15 文字) は通し、6 回 (18 文字) で当たる。
+        assert_eq!(find_repetition_loop(&"はい、".repeat(5)), None);
+        assert_eq!(find_repetition_loop(&"はい、".repeat(6)), Some((3, 6)));
+        // 文: 3 回は通し、4 回で当たる。
+        let sentence = "ご視聴ありがとうございました。";
+        assert_eq!(find_repetition_loop(&sentence.repeat(3)), None);
+        // 単位の上限: 32 文字は見て、33 文字は見ない。
+        let unit32 = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみ";
+        assert_eq!(unit32.chars().count(), 32);
+        assert_eq!(find_repetition_loop(&unit32.repeat(4)), Some((32, 4)));
+        let unit33 = format!("{unit32}む");
+        assert_eq!(find_repetition_loop(&unit33.repeat(4)), None);
+    }
+
     #[test]
     fn ordinary_japanese_with_short_repeats_is_not_a_loop() {
         for text in [
