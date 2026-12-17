@@ -10,7 +10,7 @@
 //! # 失敗しても止めない、ただし黙らない
 //!
 //! DB の書き込み失敗でパイプラインを止めない (発話が消える方が悪い)。
-//! ただし wiki「台帳データの静かな破壊」の教訓どおり、
+//! ただし、読めないのを「空」と取り違えると、上書きで台帳が静かに壊れるので、
 //! **失敗を「空」に化けさせない**:
 //!
 //! - 読み出しに失敗したら `Err` を返す。空の `Vec` を返してはいけない
@@ -1106,7 +1106,7 @@ mod tests {
 
     #[test]
     fn unreadable_database_is_an_error_not_an_empty_list() {
-        // wiki「台帳データの静かな破壊」: 読めない状態を空に化けさせない。
+        // 読めない状態を空に化けさせない (空と取り違えると、上書きで台帳が静かに壊れる)。
         let dir = std::env::temp_dir().join(format!("nox-history-broken-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("テスト用ディレクトリ");
