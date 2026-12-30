@@ -34,8 +34,9 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement,
-    IUIAutomationLegacyIAccessiblePattern, IUIAutomationTextPattern, IUIAutomationValuePattern,
-    UIA_LegacyIAccessiblePatternId, UIA_TextPatternId, UIA_ValuePatternId,
+    IUIAutomationLegacyIAccessiblePattern, IUIAutomationTextPattern, IUIAutomationTextRange,
+    IUIAutomationValuePattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
+    TextUnit_Character, UIA_LegacyIAccessiblePatternId, UIA_TextPatternId, UIA_ValuePatternId,
 };
 
 /// 取得を見切る時間。これを超えたら空のコンテキストで続行する。
@@ -252,8 +253,9 @@ pub(crate) fn must_not_read(element: &IUIAutomationElement) -> bool {
 
 /// 切り詰めるときにどちらの端を残すか。
 ///
-/// deep context は**末尾**を残す — キャレット付近は文書の後ろ側にあり、
-/// 今書いている話題に近い。[`crate::screen`] の画面質問は**先頭**を残す —
+/// deep context は**末尾**を残す — 今書いている話題に近いから。長い文書では
+/// 「末尾」をキャレットの位置で決める ([`text_before_caret`])。
+/// [`crate::screen`] の画面質問は**先頭**を残す —
 /// 画面は上から読むもので、一覧の先頭が消えたら「一覧を出して」の答えに
 /// ならない。**用途で逆向きになる**ので、読み取り関数を共有するなら
 /// 引数で受けるほかない (定数を 2 つ置いて片方が腐るのを避ける)。
@@ -285,8 +287,19 @@ pub(crate) fn read_element_capped(
     keep: Keep,
 ) -> ScreenContext {
     if let Some((text, source)) = read_body(element, cap) {
+        // `TextPattern` の本文が上限いっぱいに返ってきたら、文書の**先頭**で
+        // 切れている。`trim_to` で末尾を残しても、もう先頭側しか無いので、
+        // キャレットの手前を読み直す。上限より短ければ全文が取れている。
+        let cut_at_head = keep == Keep::Tail
+            && source == ContextSource::TextPattern
+            && text.encode_utf16().count() >= cap;
+        let near_caret = if cut_at_head {
+            text_before_caret(element, cap)
+        } else {
+            None
+        };
         return ScreenContext {
-            text: trim_to(&text, cap, keep),
+            text: trim_to(near_caret.as_deref().unwrap_or(&text), cap, keep),
             source,
         };
     }
@@ -330,20 +343,84 @@ pub(crate) fn read_body(
     None
 }
 
-/// `TextPattern` から文書テキストを取る。エディタやブラウザの入力欄向け。
-fn text_from_text_pattern(element: &IUIAutomationElement, cap: usize) -> Option<String> {
+fn text_pattern(element: &IUIAutomationElement) -> Option<IUIAutomationTextPattern> {
     // SAFETY: element は有効。パターン非対応なら Err か NULL。
     let pattern = unsafe { element.GetCurrentPattern(UIA_TextPatternId) }.ok()?;
-    let pattern: IUIAutomationTextPattern = pattern.cast().ok()?;
+    pattern.cast().ok()
+}
 
-    // SAFETY: pattern は有効。
-    let range = unsafe { pattern.DocumentRange() }.ok()?;
-    // GetText は上限を渡せる。相手に大量のテキストを作らせない。
+/// 範囲のテキスト。空白だけなら `None`。
+///
+/// **`cap` は範囲の始めから数える** (Microsoft Learn の `TextRange_GetText`)。
+/// 長い範囲に渡すと、残るのは先頭側になる。
+fn range_text(range: &IUIAutomationTextRange, cap: usize) -> Option<String> {
     // SAFETY: range は有効。
     let text = unsafe { range.GetText(cap.min(i32::MAX as usize) as i32) }.ok()?;
-
     let text = text.to_string();
     (!text.trim().is_empty()).then_some(text)
+}
+
+/// `TextPattern` から文書テキストを取る。エディタやブラウザの入力欄向け。
+///
+/// 上限を渡すのは、相手に大量のテキストを作らせないため。**長い文書では
+/// 先頭の `cap` 文字だけ**が返る ([`range_text`])。
+fn text_from_text_pattern(element: &IUIAutomationElement, cap: usize) -> Option<String> {
+    let pattern = text_pattern(element)?;
+    // SAFETY: pattern は有効。
+    let range = unsafe { pattern.DocumentRange() }.ok()?;
+    range_text(&range, cap)
+}
+
+/// キャレットの手前 `cap` 文字を取る。上限で切れる長い文書向け。
+///
+/// 範囲を選択しているときは、その**終わり**から数える (選択した文章も入る)。
+/// キャレットを教えてくれない相手では、文書の末尾から数える。
+///
+/// `None` になるのは、手前に文章が無いとき (キャレットが文書の先頭) と、
+/// 相手が範囲の操作に応じないとき。呼び出し側は、読めている先頭を使う。
+///
+/// # 文書の先頭からキャレットまでを丸ごと読まない理由
+///
+/// 1 文字ずつ戻るぶん短い文書では遅いが、文書の長さで時間が伸びにくい。
+/// 実測は design.md の「deep context」の節。
+fn text_before_caret(element: &IUIAutomationElement, cap: usize) -> Option<String> {
+    let pattern = text_pattern(element)?;
+    let anchor = caret_range(&pattern)
+        // SAFETY: pattern は有効。
+        .or_else(|| unsafe { pattern.DocumentRange() }.ok())?;
+    let back = i32::try_from(cap).ok()?.checked_neg()?;
+    // SAFETY: どの範囲も、同じ要素の同じパターンから取ったもの。
+    let range = unsafe {
+        let range = anchor.Clone().ok()?;
+        // 終わりの 1 点に畳んでから、始めの端だけを手前へ動かす。
+        range
+            .MoveEndpointByRange(
+                TextPatternRangeEndpoint_Start,
+                &anchor,
+                TextPatternRangeEndpoint_End,
+            )
+            .ok()?;
+        range
+            .MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, back)
+            .ok()?;
+        range
+    };
+    // 動かす単位の「1 文字」は、改行や絵文字では UTF-16 で 2 つ以上になる。
+    // ここで `cap` を渡すと、いちばん欲しい**キャレット側**が切れるので余裕を
+    // 持たせ、最後の切り詰めは [`trim_to`] に任せる。
+    range_text(&range, cap.saturating_mul(4))
+}
+
+/// 選択範囲 (何も選んでいなければキャレットの 1 点)。取れなければ `None`。
+fn caret_range(pattern: &IUIAutomationTextPattern) -> Option<IUIAutomationTextRange> {
+    // SAFETY: pattern は有効。キャレットの無い相手は Err か空の配列を返す。
+    unsafe {
+        let ranges = pattern.GetSelection().ok()?;
+        if ranges.Length().ok()? < 1 {
+            return None;
+        }
+        ranges.GetElement(0).ok()
+    }
 }
 
 /// `ValuePattern` から値を取る。単純なテキストボックス向け。
@@ -501,6 +578,212 @@ mod tests {
         ] {
             assert!(!source.label().is_empty(), "{source:?}");
         }
+    }
+
+    // --- 長い文書でどこを読むか (本物の入力欄に UIA で問い合わせる) ---
+
+    /// 画面に出さない、複数行の入力欄 (Windows 同梱のリッチエディット)。
+    ///
+    /// ただの `EDIT` は使えない。UIA から `TextPattern` が取れず、値も先頭の
+    /// 4,096 文字で切れる (2026-12-31 実測)。
+    ///
+    /// **専用スレッドで作り、そこでメッセージを回し続ける。** UIA は窓を
+    /// 作ったスレッドへ問い合わせるので、テストのスレッドで作って読むと、
+    /// 応える側がいないまま待ち続ける。
+    struct EditBox {
+        hwnd: isize,
+        thread_id: u32,
+        thread: Option<std::thread::JoinHandle<()>>,
+        /// 同時に開くのは 1 つだけ ([`EDIT_BOX`])。
+        _turn: std::sync::MutexGuard<'static, ()>,
+    }
+
+    /// 入力欄を使うテストの順番待ち。
+    ///
+    /// 1 つのプロセスの中で、入力欄をいくつも同時に立てて UIA で読むと、
+    /// `ElementFromHandle` がときどき E_FAIL を返す (2026-12-31 実測)。
+    static EDIT_BOX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    impl EditBox {
+        /// `selection` は UTF-16 で数えた (始め, 終わり)。同じ値ならキャレット。
+        fn open(text: &str, selection: (usize, usize)) -> Self {
+            use windows::core::{w, PCWSTR};
+            use windows::Win32::Foundation::{LPARAM, WPARAM};
+            use windows::Win32::System::LibraryLoader::LoadLibraryW;
+            use windows::Win32::System::Threading::GetCurrentThreadId;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, SendMessageW,
+                ES_MULTILINE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WS_OVERLAPPED,
+            };
+            /// 選択範囲を決めるメッセージ (winuser.h)。
+            const EM_SETSEL: u32 = 0x00B1;
+
+            // 前のテストが落ちていても、順番待ちとしては使える。
+            let turn = EDIT_BOX.lock().unwrap_or_else(|e| e.into_inner());
+            let text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let thread = std::thread::spawn(move || {
+                // SAFETY: Windows 同梱のクラスで作る自前の窓。text は 0 で終わり、
+                // 呼び出しの間は生きている。窓はこのスレッドで壊す。
+                unsafe {
+                    // 読み込むと、クラス `RICHEDIT50W` が登録される。
+                    LoadLibraryW(w!("msftedit.dll")).expect("msftedit.dll を読めない");
+                    let hwnd = CreateWindowExW(
+                        WINDOW_EX_STYLE::default(),
+                        w!("RICHEDIT50W"),
+                        PCWSTR(text.as_ptr()),
+                        WS_OVERLAPPED | WINDOW_STYLE(ES_MULTILINE as u32),
+                        0,
+                        0,
+                        400,
+                        300,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .expect("入力欄を作れない");
+                    SendMessageW(
+                        hwnd,
+                        EM_SETSEL,
+                        Some(WPARAM(selection.0)),
+                        Some(LPARAM(selection.1 as isize)),
+                    );
+                    tx.send((hwnd.0 as isize, GetCurrentThreadId()))
+                        .expect("窓の番号を渡せない");
+                    let mut msg = MSG::default();
+                    // WM_QUIT で 0、失敗で -1。
+                    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                        DispatchMessageW(&msg);
+                    }
+                    let _ = DestroyWindow(hwnd);
+                }
+            });
+            let (hwnd, thread_id) = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("入力欄が立ち上がらない");
+            Self {
+                hwnd,
+                thread_id,
+                thread: Some(thread),
+                _turn: turn,
+            }
+        }
+
+        /// deep context と同じ関数で読む。
+        fn read(&self, cap: usize, keep: Keep) -> ScreenContext {
+            use windows::Win32::Foundation::HWND;
+
+            // SAFETY: このスレッドで COM を初期化し、UIA の物を手放してから戻す。
+            unsafe {
+                let com = CoInitializeEx(None, COINIT_MULTITHREADED);
+                assert!(com.is_ok(), "COM を初期化できない: {com:?}");
+                let context = {
+                    let automation: IUIAutomation =
+                        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                            .expect("UIA を生成できる");
+                    let element = automation
+                        .ElementFromHandle(HWND(self.hwnd as *mut _))
+                        .expect("入力欄の要素を取れる");
+                    read_element_capped(&element, cap, keep)
+                };
+                CoUninitialize();
+                context
+            }
+        }
+    }
+
+    impl Drop for EditBox {
+        fn drop(&mut self) {
+            use windows::Win32::Foundation::{LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+            // SAFETY: 自分で立てたスレッドへ終わりを知らせるだけ。
+            unsafe {
+                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// 上限よりずっと長い文書。`(全文, 「途中の目印」の直後の位置)`。
+    fn long_document() -> (String, usize) {
+        let filler = "あいうえお。".repeat(500);
+        let before = format!("先頭の目印{filler}途中の目印");
+        let caret = before.encode_utf16().count();
+        (format!("{before}{filler}末尾の目印"), caret)
+    }
+
+    #[test]
+    fn a_long_document_is_read_just_before_the_caret() {
+        // 上限つきの読み取りは文書の先頭から数える。それを末尾として扱うと、
+        // 長い文書では何十画面も前の文章を文脈として渡してしまう。
+        let (text, caret) = long_document();
+        let context =
+            EditBox::open(&text, (caret, caret)).read(MAX_CONTEXT_CHARS, Keep::Tail);
+        assert_eq!(context.source, ContextSource::TextPattern);
+        assert!(context.text.ends_with("途中の目印"), "キャレットの手前で終わる");
+        assert!(!context.text.contains("先頭の目印"));
+        assert!(!context.text.contains("末尾の目印"));
+        // 手前の文章を上限まで使えていること。
+        assert_eq!(context.text.chars().count(), MAX_CONTEXT_CHARS);
+    }
+
+    #[test]
+    fn a_long_document_is_read_to_its_end_when_the_caret_is_there() {
+        // いちばん多い使い方 (文書の最後に書き足す)。
+        let (text, _) = long_document();
+        let end = text.encode_utf16().count();
+        let context = EditBox::open(&text, (end, end)).read(MAX_CONTEXT_CHARS, Keep::Tail);
+        assert!(context.text.ends_with("末尾の目印"));
+    }
+
+    #[test]
+    fn a_selection_in_a_long_document_is_part_of_the_context() {
+        // 選んだ文章を言い直すとき、その文章が手がかりから抜けないこと。
+        let (text, caret) = long_document();
+        let start = caret - "途中の目印".encode_utf16().count();
+        let context =
+            EditBox::open(&text, (start, caret)).read(MAX_CONTEXT_CHARS, Keep::Tail);
+        assert!(context.text.ends_with("途中の目印"));
+    }
+
+    #[test]
+    fn the_head_is_used_when_nothing_precedes_the_caret() {
+        let (text, _) = long_document();
+        let context = EditBox::open(&text, (0, 0)).read(MAX_CONTEXT_CHARS, Keep::Tail);
+        assert!(context.text.starts_with("先頭の目印"));
+    }
+
+    #[test]
+    fn wide_characters_do_not_push_out_the_text_at_the_caret() {
+        // 絵文字は UTF-16 で 2 つ。読み取りの上限をそのまま渡すと、
+        // キャレット側が切れる。
+        let before = format!("{}直前の目印", "😀".repeat(1_500));
+        let caret = before.encode_utf16().count();
+        let text = format!("{before}{}", "あ".repeat(1_500));
+        let context = EditBox::open(&text, (caret, caret)).read(1_000, Keep::Tail);
+        assert!(context.text.ends_with("直前の目印"));
+        assert!(context.text.chars().count() <= 1_000);
+    }
+
+    #[test]
+    fn a_short_document_is_read_whole_wherever_the_caret_is() {
+        let text = "前の文章。後の文章。";
+        let caret = "前の文章。".encode_utf16().count();
+        let context =
+            EditBox::open(text, (caret, caret)).read(MAX_CONTEXT_CHARS, Keep::Tail);
+        assert_eq!(context.text, text);
+    }
+
+    #[test]
+    fn keeping_the_head_ignores_the_caret() {
+        // 画面質問は一覧の先頭が要る。キャレットに引きずられないこと。
+        let (text, caret) = long_document();
+        let context =
+            EditBox::open(&text, (caret, caret)).read(MAX_CONTEXT_CHARS, Keep::Head);
+        assert!(context.text.starts_with("先頭の目印"));
     }
 
     /// アプリごとに何が読めるかを実機で調べる診断。
