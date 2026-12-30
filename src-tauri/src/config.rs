@@ -586,7 +586,7 @@ pub struct Config {
     pub overlay_enabled: bool,
     /// 画面のテキストを読んで文脈として使うか (deep context)。
     ///
-    /// **既定は無効。** 有効にすると、挿入先の画面に表示されている文章が
+    /// **既定は無効。** 有効にすると、フォーカス中の要素の文章 (画面の外の部分も入りうる) が
     /// STT / 整形の API へ送られる (design.md R1)。UI でその旨を明示すること。
     pub deep_context: bool,
     /// 貼り付けた後の手直しから辞書を自動学習するか ([`crate::learn`])。

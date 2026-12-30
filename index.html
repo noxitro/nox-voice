@@ -598,10 +598,11 @@
                 <p class="warn warn-block" id="deep-context-warning">
                   <svg class="warn-icon" aria-hidden="true"><use href="#icon-warn" /></svg>
                   <span>
-                    オンにすると、録音開始時に<strong>フォーカスのある入力欄や文書の文章</strong>
-                    (最大 2,000 文字。画面の外に隠れている部分を含むことがあります)が読み取られ、
-                    認識・整形のためクラウド(Groq / Gemini。OpenRouter のキーを入れていれば
-                    OpenRouter と、その先のモデル提供元にも)へ送信されます。パスワード欄は読み取りません。
+                    オンにすると、録音開始時に<strong>フォーカスのある要素(入力欄や文書など)の
+                    文章</strong>が最大 2,000 文字読み取られ、認識・整形のためクラウド(Groq / Gemini。
+                    OpenRouter のキーを入れていれば OpenRouter と、その先のモデル提供元にも)へ
+                    送信されます。画面の外に隠れている部分を含むことがあり、文章が空か読めないときは、
+                    項目名や入力欄の見出しなどを送ります。パスワード欄は読み取りません。
                     読み取った内容は履歴には保存されません。
                   </span>
                 </p>
