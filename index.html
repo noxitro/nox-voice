@@ -389,7 +389,7 @@
                     <button type="button" id="openrouter-key-clear" disabled>キーを消す</button>
                   </div>
                   <small class="field-note" id="openrouter-key-note" aria-live="polite"
-                    >入れたときだけ、整形の第2の控えとして OpenRouter を使います。「同時に頼む」(既定)では、録音のたびに整形の指示一式を送ります。「キーを消す」で外れます。</small
+                    >入れたときだけ、整形の第2の控えとして OpenRouter を使います。「同時に頼む」(既定)では、録音のたびに、文字起こしを含む整形の指示一式を送ります。「キーを消す」で外れます。</small
                   >
                 </div>
                 <p class="hint">
@@ -481,11 +481,12 @@
                   <span>Groq も整形に使う(控え)</span>
                 </label>
                 <p class="hint">
-                  <strong>Groq へ送るのは整形の指示一式</strong>です。生転写・辞書・文体指示に
-                  加え、画面コンテキストがオンなら<strong>画面のテキストも Groq へ送られます</strong>
+                  <strong>Groq へ送るのは整形の指示一式</strong>です。生転写・辞書・文体の指示・
+                  共通ルールと、録音を始めたときに前面にあったアプリの名前です。画面コンテキストが
+                  オンなら<strong>画面のテキストも Groq へ送られます</strong>
                   (「同時に頼む」では<strong>録音のたび</strong>)。これとは別に、クラウドの音声認識では、
-                  音声・辞書の表記と、画面コンテキストがオンなら画面のテキストの一部を、この設定に
-                  関係なく録音のたびに Groq へ送ります。オフにすると Groq には整形を頼まず、
+                  録音のたびに音声と辞書の表記を、画面コンテキストがオンなら画面のテキストの一部も
+                  (画面質問の録音を除く)、この設定に関係なく Groq へ送ります。オフにすると Groq には整形を頼まず、
                   Gemini が落ちたときは生転写がそのまま使われます(OpenRouter のキーがあれば
                   OpenRouter に頼みます)。
                 </p>
@@ -517,8 +518,8 @@
                      参加する。候補と既定名は ConfigView (OPENROUTER_FORMAT_MODEL_CANDIDATES)。 -->
                 <p class="hint">
                   <strong>OpenRouter の API キーを入れると</strong>、OpenRouter も控えに加わり、
-                  整形の指示一式(生転写・辞書・文体指示、画面コンテキストがオンなら
-                  <strong>画面のテキスト</strong>)が <strong>OpenRouter と、その先のモデル提供元へ送られます</strong>
+                  整形の指示一式(生転写・辞書・文体の指示・共通ルール・アプリの名前、画面コンテキストが
+                  オンなら<strong>画面のテキスト</strong>)が <strong>OpenRouter と、その先のモデル提供元へ送られます</strong>
                   (「同時に頼む」では<strong>録音のたび</strong>、「失敗してから頼む」では Gemini と
                   上の Groq が使えなかった録音だけ)。
                   無料モデルでは、提供元が送信内容を記録して製品の改善に使う場合があります。
@@ -597,9 +598,10 @@
                 <p class="warn warn-block" id="deep-context-warning">
                   <svg class="warn-icon" aria-hidden="true"><use href="#icon-warn" /></svg>
                   <span>
-                    オンにすると、録音開始時に<strong>前景アプリの画面に表示されている
-                    文章</strong>が読み取られ、認識・整形のためクラウド(Groq / Gemini。OpenRouter の
-                    キーを入れていれば OpenRouter にも)へ送信されます。パスワード欄は読み取りません。
+                    オンにすると、録音開始時に<strong>フォーカスのある入力欄や文書の文章</strong>
+                    (最大 2,000 文字。画面の外に隠れている部分を含むことがあります)が読み取られ、
+                    認識・整形のためクラウド(Groq / Gemini。OpenRouter のキーを入れていれば
+                    OpenRouter と、その先のモデル提供元にも)へ送信されます。パスワード欄は読み取りません。
                     読み取った内容は履歴には保存されません。
                   </span>
                 </p>
@@ -712,7 +714,7 @@
               </div>
               <p class="hint">
                 固有名詞や専門用語の<strong>表記</strong>を安定させます。よみは整形
-                (Gemini) 側でだけ使われます — 音声認識のモデルには読み仮名を渡せません
+                でだけ使われます — 音声認識のモデルには読み仮名を渡せません
               </p>
               <!--
                 枠の使用状況。**溢れを黙って捨てないための表示**で、この機能の
