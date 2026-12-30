@@ -45,6 +45,13 @@ pub const CAPTURE_TIMEOUT: Duration = Duration::from_millis(300);
 /// 画面テキストの上限。長すぎるとプロンプトを圧迫し、送る情報も増える。
 pub const MAX_CONTEXT_CHARS: usize = 2_000;
 
+/// 文書が上限より長いかを見分けるために、余分に頼む量 (UTF-16)。
+///
+/// 上限ちょうどで頼むと、「ちょうどで終わる文書」と「切れた文書」が同じに
+/// 見える。しかもリッチエディットは絵文字の途中で切らず、切れているのに
+/// 頼んだ量より短く返す (つないだ絵文字で 9 短い。2026-12-31 実測)。
+const LENGTH_PROBE: usize = 64;
+
 /// 取得した画面コンテキスト。
 ///
 /// `Clone` は付けるが、**履歴には渡さないこと** (モジュール doc 参照)。
@@ -286,22 +293,25 @@ pub(crate) fn read_element_capped(
     cap: usize,
     keep: Keep,
 ) -> ScreenContext {
-    if let Some((text, source)) = read_body(element, cap) {
-        // `TextPattern` の本文が上限いっぱいに返ってきたら、文書の**先頭**で
+    let request = match keep {
+        Keep::Head => cap,
+        Keep::Tail => cap.saturating_add(LENGTH_PROBE),
+    };
+    if let Some((text, source)) = read_body(element, request) {
+        // `TextPattern` の本文が上限を超えて返ってきたら、文書の**先頭**で
         // 切れている。`trim_to` で末尾を残しても、もう先頭側しか無いので、
-        // キャレットの手前を読み直す。上限より短ければ全文が取れている。
+        // キャレットの手前を読み直す。上限までなら全文が取れている。
         let cut_at_head = keep == Keep::Tail
             && source == ContextSource::TextPattern
-            && text.encode_utf16().count() >= cap;
-        let near_caret = if cut_at_head {
-            text_before_caret(element, cap)
+            && text.encode_utf16().count() > cap;
+        let text = if !cut_at_head {
+            trim_to(&text, cap, keep)
+        } else if let Some(near_caret) = text_before_caret(element, cap) {
+            trim_to(&near_caret, cap, Keep::Tail)
         } else {
-            None
+            trim_to(&text, cap, Keep::Head)
         };
-        return ScreenContext {
-            text: trim_to(near_caret.as_deref().unwrap_or(&text), cap, keep),
-            source,
-        };
+        return ScreenContext { text, source };
     }
     if let Some(text) = text_from_name(element) {
         return ScreenContext {
@@ -351,8 +361,8 @@ fn text_pattern(element: &IUIAutomationElement) -> Option<IUIAutomationTextPatte
 
 /// 範囲のテキスト。空白だけなら `None`。
 ///
-/// **`cap` は範囲の始めから数える** (Microsoft Learn の `TextRange_GetText`)。
-/// 長い範囲に渡すと、残るのは先頭側になる。
+/// **`cap` は範囲の始めから数える** (Edge・.NET・リッチエディットで実測、
+/// 2026-12-31)。長い範囲に渡すと、残るのは先頭側になる。
 fn range_text(range: &IUIAutomationTextRange, cap: usize) -> Option<String> {
     // SAFETY: range は有効。
     let text = unsafe { range.GetText(cap.min(i32::MAX as usize) as i32) }.ok()?;
@@ -378,17 +388,37 @@ fn text_from_text_pattern(element: &IUIAutomationElement, cap: usize) -> Option<
 ///
 /// `None` になるのは、手前に文章が無いとき (キャレットが文書の先頭) と、
 /// 相手が範囲の操作に応じないとき。呼び出し側は、読めている先頭を使う。
+fn text_before_caret(element: &IUIAutomationElement, cap: usize) -> Option<String> {
+    let pattern = text_pattern(element)?;
+    // SAFETY: pattern は有効。
+    let document = unsafe { pattern.DocumentRange() }.ok()?;
+    text_before(&document, caret_range(&pattern).as_ref(), cap)
+}
+
+/// `document` の中で、`caret` の終わりから手前へ `cap` 文字を取る。
+///
+/// # `document` の外へは出ない
+///
+/// Chromium 系の範囲は要素の中に閉じず、**ページ全体の上を動く**。端を
+/// 止めないと、フォーカスのある欄より手前の文章や、別の入力欄の値まで読む
+/// (Edge で実測、2026-12-31)。それらは [`must_not_read`] の判定を通っていない。
+/// 欄の中にいると確かめられなければ、読まずに `None` を返す。
 ///
 /// # 文書の先頭からキャレットまでを丸ごと読まない理由
 ///
 /// 1 文字ずつ戻るぶん短い文書では遅いが、文書の長さで時間が伸びにくい。
 /// 実測は design.md の「deep context」の節。
-fn text_before_caret(element: &IUIAutomationElement, cap: usize) -> Option<String> {
-    let pattern = text_pattern(element)?;
-    let anchor = caret_range(&pattern)
-        // SAFETY: pattern は有効。
-        .or_else(|| unsafe { pattern.DocumentRange() }.ok())?;
+fn text_before(
+    document: &IUIAutomationTextRange,
+    caret: Option<&IUIAutomationTextRange>,
+    cap: usize,
+) -> Option<String> {
     let back = i32::try_from(cap).ok()?.checked_neg()?;
+    // 別の欄に残っている選択は、この欄のキャレットではない。
+    let anchor = match caret {
+        Some(caret) if ends_inside(caret, document)? => caret,
+        _ => document,
+    };
     // SAFETY: どの範囲も、同じ要素の同じパターンから取ったもの。
     let range = unsafe {
         let range = anchor.Clone().ok()?;
@@ -396,19 +426,62 @@ fn text_before_caret(element: &IUIAutomationElement, cap: usize) -> Option<Strin
         range
             .MoveEndpointByRange(
                 TextPatternRangeEndpoint_Start,
-                &anchor,
+                anchor,
                 TextPatternRangeEndpoint_End,
             )
             .ok()?;
         range
             .MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, back)
             .ok()?;
+        let overshoot = range
+            .CompareEndpoints(
+                TextPatternRangeEndpoint_Start,
+                document,
+                TextPatternRangeEndpoint_Start,
+            )
+            .ok()?;
+        if overshoot < 0 {
+            range
+                .MoveEndpointByRange(
+                    TextPatternRangeEndpoint_Start,
+                    document,
+                    TextPatternRangeEndpoint_Start,
+                )
+                .ok()?;
+        }
         range
     };
-    // 動かす単位の「1 文字」は、改行や絵文字では UTF-16 で 2 つ以上になる。
-    // ここで `cap` を渡すと、いちばん欲しい**キャレット側**が切れるので余裕を
+    // 動かす単位の「1 文字」は、改行や絵文字では UTF-16 で 2 つ以上になる
+    // (Edge は、つないだ家族の絵文字の 11 を 1 文字と数える。実測)。ここで
+    // `cap` を渡すと、いちばん欲しい**キャレット側**が切れるので余裕を
     // 持たせ、最後の切り詰めは [`trim_to`] に任せる。
-    range_text(&range, cap.saturating_mul(4))
+    range_text(&range, cap.saturating_mul(16))
+}
+
+/// `caret` の終わりが `document` の中 (両端を含む) にあるか。
+/// 相手が比べさせてくれなければ `None`。
+fn ends_inside(
+    caret: &IUIAutomationTextRange,
+    document: &IUIAutomationTextRange,
+) -> Option<bool> {
+    // SAFETY: どちらも、同じ要素の同じパターンから取った範囲。
+    unsafe {
+        let from_start = caret
+            .CompareEndpoints(
+                TextPatternRangeEndpoint_End,
+                document,
+                TextPatternRangeEndpoint_Start,
+            )
+            .ok()?;
+        let from_end = caret
+            .CompareEndpoints(
+                TextPatternRangeEndpoint_End,
+                document,
+                TextPatternRangeEndpoint_End,
+            )
+            .ok()?;
+        Some(from_start >= 0 && from_end <= 0)
+    }
 }
 
 /// 選択範囲 (何も選んでいなければキャレットの 1 点)。取れなければ `None`。
@@ -480,6 +553,12 @@ pub(crate) fn trim_to(text: &str, cap: usize, keep: Keep) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::System::Com::SAFEARRAY;
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationElementArray, IUIAutomationTextRange_Impl, TextPatternRangeEndpoint, TextUnit,
+        UIA_TEXTATTRIBUTE_ID,
+    };
 
     #[test]
     fn disabled_capture_touches_nothing() {
@@ -769,6 +848,32 @@ mod tests {
     }
 
     #[test]
+    fn an_emoji_at_the_limit_does_not_hide_that_the_document_is_longer() {
+        // リッチエディットは絵文字の途中で切らないので、上限で切れた文書でも
+        // 頼んだ量より短く返る。長さだけで「全文が取れた」と読まないこと。
+        for emoji in ["😀", "👨\u{200d}👩\u{200d}👧\u{200d}👦"] {
+            for shift in 0..3 {
+                let before = format!("{}{}直前の目印", "H".repeat(shift), emoji.repeat(3_000));
+                let caret = before.encode_utf16().count();
+                let text = format!("{before}{}", "あ".repeat(500));
+                let context =
+                    EditBox::open(&text, (caret, caret)).read(MAX_CONTEXT_CHARS, Keep::Tail);
+                assert!(
+                    context.text.ends_with("直前の目印"),
+                    "{emoji} を {shift} 文字ずらした文書"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_document_of_exactly_the_limit_is_read_whole() {
+        let text = format!("先頭{}末尾", "あ".repeat(MAX_CONTEXT_CHARS - 4));
+        let context = EditBox::open(&text, (1_000, 1_000)).read(MAX_CONTEXT_CHARS, Keep::Tail);
+        assert_eq!(context.text, text);
+    }
+
+    #[test]
     fn a_short_document_is_read_whole_wherever_the_caret_is() {
         let text = "前の文章。後の文章。";
         let caret = "前の文章。".encode_utf16().count();
@@ -784,6 +889,253 @@ mod tests {
         let context =
             EditBox::open(&text, (caret, caret)).read(MAX_CONTEXT_CHARS, Keep::Head);
         assert!(context.text.starts_with("先頭の目印"));
+    }
+
+    // --- 欄の外を読まないこと (Chromium 系のまねをする偽の範囲) ---
+
+    /// ページ全体の上を動く範囲。**欄の端では止まらない。**
+    ///
+    /// リッチエディットは窓の全体が 1 つの文書なので、欄の外が無く、
+    /// 「外へ出ない」を確かめられない。
+    #[windows::core::implement(IUIAutomationTextRange)]
+    struct PageRange {
+        page: std::rc::Rc<Vec<char>>,
+        start: std::cell::Cell<usize>,
+        end: std::cell::Cell<usize>,
+        quirks: Quirks,
+    }
+
+    /// 相手ごとの違い。
+    #[derive(Clone, Copy)]
+    struct Quirks {
+        /// 端を比べさせてくれるか。
+        comparable: bool,
+        /// 動かす単位の「1 文字」が、テキストの何文字にあたるか。
+        unit: usize,
+    }
+
+    const ORDINARY: Quirks = Quirks {
+        comparable: true,
+        unit: 1,
+    };
+
+    impl PageRange {
+        fn at(&self, endpoint: TextPatternRangeEndpoint) -> &std::cell::Cell<usize> {
+            if endpoint == TextPatternRangeEndpoint_Start {
+                &self.start
+            } else {
+                &self.end
+            }
+        }
+    }
+
+    /// 相手の範囲の、端の位置。
+    fn position(
+        range: windows::core::Ref<IUIAutomationTextRange>,
+        endpoint: TextPatternRangeEndpoint,
+    ) -> windows::core::Result<usize> {
+        Ok(range
+            .ok()?
+            .cast_object_ref::<PageRange>()?
+            .at(endpoint)
+            .get())
+    }
+
+    fn unused<T>() -> windows::core::Result<T> {
+        Err(windows::Win32::Foundation::E_NOTIMPL.into())
+    }
+
+    impl IUIAutomationTextRange_Impl for PageRange_Impl {
+        fn Clone(&self) -> windows::core::Result<IUIAutomationTextRange> {
+            Ok(PageRange {
+                page: self.page.clone(),
+                start: self.start.clone(),
+                end: self.end.clone(),
+                quirks: self.quirks,
+            }
+            .into())
+        }
+        fn CompareEndpoints(
+            &self,
+            endpoint: TextPatternRangeEndpoint,
+            other: windows::core::Ref<IUIAutomationTextRange>,
+            other_endpoint: TextPatternRangeEndpoint,
+        ) -> windows::core::Result<i32> {
+            if !self.quirks.comparable {
+                return unused();
+            }
+            Ok(self.at(endpoint).get() as i32 - position(other, other_endpoint)? as i32)
+        }
+        fn GetText(&self, max: i32) -> windows::core::Result<windows::core::BSTR> {
+            // 端が逆さまなら空。ここで panic すると、テストの失敗ではなく
+            // プロセスごとの異常終了になる (COM の境目を越えられない)。
+            let text: String = self
+                .page
+                .get(self.start.get()..self.end.get())
+                .unwrap_or_default()
+                .iter()
+                .take(max as usize)
+                .collect();
+            Ok(text.into())
+        }
+        fn MoveEndpointByUnit(
+            &self,
+            endpoint: TextPatternRangeEndpoint,
+            _unit: TextUnit,
+            count: i32,
+        ) -> windows::core::Result<i32> {
+            let from = self.at(endpoint).get();
+            let to = from
+                .saturating_add_signed(count as isize * self.quirks.unit as isize)
+                .min(self.page.len());
+            self.at(endpoint).set(to);
+            Ok(count)
+        }
+        fn MoveEndpointByRange(
+            &self,
+            endpoint: TextPatternRangeEndpoint,
+            other: windows::core::Ref<IUIAutomationTextRange>,
+            other_endpoint: TextPatternRangeEndpoint,
+        ) -> windows::core::Result<()> {
+            self.at(endpoint).set(position(other, other_endpoint)?);
+            Ok(())
+        }
+
+        // 読み取りが使わない操作。
+        fn Compare(
+            &self,
+            _: windows::core::Ref<IUIAutomationTextRange>,
+        ) -> windows::core::Result<windows::core::BOOL> {
+            unused()
+        }
+        fn ExpandToEnclosingUnit(&self, _: TextUnit) -> windows::core::Result<()> {
+            unused()
+        }
+        fn FindAttribute(
+            &self,
+            _: UIA_TEXTATTRIBUTE_ID,
+            _: &VARIANT,
+            _: windows::core::BOOL,
+        ) -> windows::core::Result<IUIAutomationTextRange> {
+            unused()
+        }
+        fn FindText(
+            &self,
+            _: &windows::core::BSTR,
+            _: windows::core::BOOL,
+            _: windows::core::BOOL,
+        ) -> windows::core::Result<IUIAutomationTextRange> {
+            unused()
+        }
+        fn GetAttributeValue(&self, _: UIA_TEXTATTRIBUTE_ID) -> windows::core::Result<VARIANT> {
+            unused()
+        }
+        fn GetBoundingRectangles(&self) -> windows::core::Result<*mut SAFEARRAY> {
+            unused()
+        }
+        fn GetEnclosingElement(&self) -> windows::core::Result<IUIAutomationElement> {
+            unused()
+        }
+        fn Move(&self, _: TextUnit, _: i32) -> windows::core::Result<i32> {
+            unused()
+        }
+        fn Select(&self) -> windows::core::Result<()> {
+            unused()
+        }
+        fn AddToSelection(&self) -> windows::core::Result<()> {
+            unused()
+        }
+        fn RemoveFromSelection(&self) -> windows::core::Result<()> {
+            unused()
+        }
+        fn ScrollIntoView(&self, _: windows::core::BOOL) -> windows::core::Result<()> {
+            unused()
+        }
+        fn GetChildren(&self) -> windows::core::Result<IUIAutomationElementArray> {
+            unused()
+        }
+    }
+
+    /// ページの中の欄を、`caret` にキャレットがあるものとして読む。
+    /// 位置はどれもページの先頭から数える。
+    fn read_field(
+        page: &str,
+        field: std::ops::Range<usize>,
+        caret: usize,
+        quirks: Quirks,
+    ) -> Option<String> {
+        let page = std::rc::Rc::new(page.chars().collect::<Vec<_>>());
+        let range = |start: usize, end: usize| -> IUIAutomationTextRange {
+            PageRange {
+                page: page.clone(),
+                start: start.into(),
+                end: end.into(),
+                quirks,
+            }
+            .into()
+        };
+        text_before(
+            &range(field.start, field.end),
+            Some(&range(caret, caret)),
+            10,
+        )
+    }
+
+    /// 上限 (10 文字) より長い文章が、欄の前後にあるページ。
+    const PAGE: &str = "欄より前にある、別の文章。0123456789abcdefghij欄より後ろの文章。";
+
+    fn field_in_page() -> std::ops::Range<usize> {
+        let start = PAGE.chars().position(|c| c == '0').expect("欄の始まり");
+        start..start + 20
+    }
+
+    #[test]
+    fn text_before_the_focused_field_is_never_read() {
+        // 別の欄の値や、`must_not_read` を通っていない欄が混ざる所。
+        let field = field_in_page();
+        let read = |caret| read_field(PAGE, field.clone(), field.start + caret, ORDINARY);
+        assert_eq!(read(0), None, "手前に何も無い");
+        assert_eq!(read(3).as_deref(), Some("012"));
+        assert_eq!(read(10).as_deref(), Some("0123456789"));
+        assert_eq!(read(15).as_deref(), Some("56789abcde"));
+        assert_eq!(read(20).as_deref(), Some("abcdefghij"));
+    }
+
+    #[test]
+    fn a_caret_outside_the_focused_field_is_ignored() {
+        // 選択が別の所に残っていても、読むのはフォーカスのある欄だけ。
+        let field = field_in_page();
+        for caret in [0, field.start - 1, field.end + 1, PAGE.chars().count()] {
+            assert_eq!(
+                read_field(PAGE, field.clone(), caret, ORDINARY).as_deref(),
+                Some("abcdefghij"),
+                "キャレットがページの {caret} 文字目"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_is_read_when_the_edge_of_the_field_is_unknown() {
+        let field = field_in_page();
+        let quirks = Quirks {
+            comparable: false,
+            ..ORDINARY
+        };
+        assert_eq!(read_field(PAGE, field.clone(), field.start + 3, quirks), None);
+    }
+
+    #[test]
+    fn long_units_do_not_push_out_the_text_at_the_caret() {
+        // つないだ絵文字を 1 文字と数える相手。戻った分を全部受け取らないと、
+        // キャレット側から切れる。切り詰めは後の `trim_to` の役目。
+        let page = format!("{}直前の目印", "あ".repeat(300));
+        let end = page.chars().count();
+        let quirks = Quirks {
+            unit: 11,
+            ..ORDINARY
+        };
+        let text = read_field(&page, 0..end, end, quirks).expect("手前の文章");
+        assert!(text.ends_with("直前の目印"));
     }
 
     /// アプリごとに何が読めるかを実機で調べる診断。
