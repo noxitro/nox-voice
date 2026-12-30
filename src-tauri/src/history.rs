@@ -10,7 +10,7 @@
 //! # 失敗しても止めない、ただし黙らない
 //!
 //! DB の書き込み失敗でパイプラインを止めない (発話が消える方が悪い)。
-//! ただし wiki「台帳データの静かな破壊」の教訓どおり、
+//! ただし、読めないのを「空」と取り違えると、上書きで台帳が静かに壊れるので、
 //! **失敗を「空」に化けさせない**:
 //!
 //! - 読み出しに失敗したら `Err` を返す。空の `Vec` を返してはいけない
@@ -53,7 +53,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
 /// スキーマのバージョン。`PRAGMA user_version` で管理する。
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// 履歴操作のエラー。
 #[derive(Debug)]
@@ -84,11 +84,14 @@ impl std::error::Error for HistoryError {}
 /// Rust の enum 定義に引きずられないよう、変換をここに閉じ込める。
 pub const OUTCOME_FORMATTED: &str = "formatted";
 pub const OUTCOME_RAW_FALLBACK: &str = "raw_fallback";
-/// 主 (Gemini) が落ち、**控え (Groq) が整形した**行。
+/// 主 (Gemini) を採らず、**控えが整形した**行。
 ///
 /// `formatted` とも `raw_fallback` とも別の値にする — 整形はできているので
 /// 劣化ではないが、主が落ちた日を後から数えられないと 2026-09-05 の
 /// 「7 件すべて生転写」のような障害に気づけない。
+///
+/// **落ちた回だけを数えるときは `format_skip_kind = 'failed'` で絞る。**
+/// 同時方式では、主が健全でも待ち期限を過ぎただけの回がここに入る。
 /// 値は [`crate::pipeline::FormatOutcome`] の serde 判別子と揃えてある。
 pub const OUTCOME_FALLBACK_FORMATTED: &str = "fallback_formatted";
 pub const OUTCOME_DISABLED: &str = "disabled";
@@ -117,6 +120,16 @@ pub struct SessionDraft {
     /// 「プロファイルが無いアプリ」を数えたいのに、古い行まで
     /// 未一致として混ざると、拡充の効果が測れなくなる。
     pub style_profile: Option<String>,
+    /// 採用した整形の提供元 ([`crate::config::FormatProvider::id`])。
+    ///
+    /// `None` は、整形の結果を採用していない行と、版 3 より前の行。
+    /// 版 3 より前の `fallback_formatted` は Groq か OpenRouter だが、
+    /// どちらかは分からない。**推測で埋めない。**
+    pub format_provider: Option<String>,
+    /// 主を採らなかった理由の種類 ([`crate::race::SkipKind::id`])。
+    ///
+    /// `None` は、主を採用した行・整形していない行と、版 3 より前の行。
+    pub format_skip_kind: Option<String>,
 }
 
 /// 再転写の結果 (更新用のまとまり)。
@@ -128,6 +141,10 @@ pub struct TranscriptionUpdate<'a> {
     pub outcome_reason: Option<&'a str>,
     pub stt_ms: u64,
     pub format_ms: u64,
+    /// [`SessionDraft::format_provider`]。
+    pub format_provider: Option<&'a str>,
+    /// [`SessionDraft::format_skip_kind`]。
+    pub format_skip_kind: Option<&'a str>,
 }
 
 /// UI へ返す 1 行。
@@ -151,6 +168,10 @@ pub struct SessionRow {
     pub created_at_ms: u64,
     /// 適用された文体プロファイル ([`SessionDraft::style_profile`] と同じ意味)。
     pub style_profile: Option<String>,
+    /// 採用した整形の提供元 ([`SessionDraft::format_provider`] と同じ意味)。
+    pub format_provider: Option<String>,
+    /// 主を採らなかった理由の種類 ([`SessionDraft::format_skip_kind`] と同じ意味)。
+    pub format_skip_kind: Option<String>,
 }
 
 /// ダッシュボード用の日次集計。
@@ -233,8 +254,9 @@ impl HistoryStore {
             "INSERT INTO sessions (
                  started_at_ms, duration_ms, target_process, target_hwnd,
                  raw_text, formatted_text, outcome, outcome_reason,
-                 stt_ms, format_ms, wav_path, created_at_ms, style_profile
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                 stt_ms, format_ms, wav_path, created_at_ms, style_profile,
+                 format_provider, format_skip_kind
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 draft.started_at_ms as i64,
                 draft.duration_ms as i64,
@@ -249,6 +271,8 @@ impl HistoryStore {
                 draft.wav_path,
                 now_ms() as i64,
                 draft.style_profile,
+                draft.format_provider,
+                draft.format_skip_kind,
             ],
         )
         .map_err(|e| HistoryError::Query(e.to_string()))?;
@@ -333,13 +357,16 @@ impl HistoryStore {
             outcome_reason,
             stt_ms,
             format_ms,
+            format_provider,
+            format_skip_kind,
         } = update;
         let conn = self.connect()?;
         conn.execute(
             "UPDATE sessions
                 SET raw_text = ?2, formatted_text = ?3, outcome = ?4,
                     outcome_reason = ?5, stt_ms = ?6, format_ms = ?7,
-                    wav_path = CASE WHEN ?8 THEN NULL ELSE wav_path END
+                    wav_path = CASE WHEN ?8 THEN NULL ELSE wav_path END,
+                    format_provider = ?9, format_skip_kind = ?10
               WHERE id = ?1",
             params![
                 id,
@@ -349,7 +376,9 @@ impl HistoryStore {
                 outcome_reason,
                 *stt_ms as i64,
                 *format_ms as i64,
-                released
+                released,
+                format_provider,
+                format_skip_kind
             ],
         )
         .map(|n| n as u64)
@@ -409,7 +438,8 @@ impl HistoryStore {
                 "SELECT id, started_at_ms, duration_ms, target_process, target_hwnd,
                         raw_text, formatted_text, outcome, outcome_reason,
                         stt_ms, format_ms, inject_outcome, clipboard_state,
-                        wav_path, created_at_ms, style_profile
+                        wav_path, created_at_ms, style_profile,
+                        format_provider, format_skip_kind
                    FROM sessions
                   WHERE (?2 IS NULL OR id < ?2)
                     AND (?3 IS NULL
@@ -504,7 +534,8 @@ impl HistoryStore {
             "SELECT id, started_at_ms, duration_ms, target_process, target_hwnd,
                     raw_text, formatted_text, outcome, outcome_reason,
                     stt_ms, format_ms, inject_outcome, clipboard_state,
-                    wav_path, created_at_ms, style_profile
+                    wav_path, created_at_ms, style_profile,
+                    format_provider, format_skip_kind
                FROM sessions WHERE id = ?1",
             params![id],
             row_to_session,
@@ -852,6 +883,8 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
         has_audio: wav_path.is_some(),
         created_at_ms: row.get::<_, i64>(14)? as u64,
         style_profile: row.get(15)?,
+        format_provider: row.get(16)?,
+        format_skip_kind: row.get(17)?,
     })
 }
 
@@ -925,6 +958,23 @@ fn migrate(conn: &Connection) -> Result<(), HistoryError> {
         .map_err(|e| HistoryError::Migrate(e.to_string()))?;
     }
 
+    if version < 3 {
+        // どの提供元が整形したかと、主を採らなかった理由の種類。
+        // 既存行は NULL のまま = 「記録していない」
+        // (`SessionDraft::format_provider` の doc)。
+        //
+        // 版の更新も同じトランザクションに入れる。列だけ足して落ちると、
+        // 次の起動で「列が既にある」と失敗し、履歴を開けなくなる。
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE sessions ADD COLUMN format_provider TEXT;
+             ALTER TABLE sessions ADD COLUMN format_skip_kind TEXT;
+             PRAGMA user_version = 3;
+             COMMIT;",
+        )
+        .map_err(|e| HistoryError::Migrate(e.to_string()))?;
+    }
+
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(|e| HistoryError::Migrate(e.to_string()))?;
     log::info!("履歴データベースを版 {SCHEMA_VERSION} へ初期化しました");
@@ -974,6 +1024,8 @@ mod tests {
             format_ms: Some(1_200),
             wav_path: None,
             style_profile: Some("chat.slack".to_string()),
+            format_provider: None,
+            format_skip_kind: None,
         }
     }
 
@@ -1056,6 +1108,8 @@ mod tests {
             has_audio: false,
             created_at_ms: 0,
             style_profile: None,
+            format_provider: None,
+            format_skip_kind: None,
         };
         assert_eq!(row.text(), Some("整形"));
         row.formatted_text = None;
@@ -1106,7 +1160,7 @@ mod tests {
 
     #[test]
     fn unreadable_database_is_an_error_not_an_empty_list() {
-        // wiki「台帳データの静かな破壊」: 読めない状態を空に化けさせない。
+        // 読めない状態を空に化けさせない (空と取り違えると、上書きで台帳が静かに壊れる)。
         let dir = std::env::temp_dir().join(format!("nox-history-broken-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("テスト用ディレクトリ");
@@ -1185,6 +1239,8 @@ mod tests {
                     outcome_reason: None,
                     stt_ms: 700,
                     format_ms: 900,
+                    format_provider: None,
+                    format_skip_kind: None,
                 },
             )
             .expect("更新できる");
@@ -1442,6 +1498,8 @@ mod tests {
                     outcome_reason: None,
                     stt_ms: 1,
                     format_ms: 1,
+                    format_provider: None,
+                    format_skip_kind: None,
                 },
             )
             .expect("更新できる");
@@ -1580,6 +1638,8 @@ mod tests {
                     outcome_reason: None,
                     stt_ms: 700,
                     format_ms: 900,
+                    format_provider: None,
+                    format_skip_kind: None,
                 },
             )
             .expect("更新できる");
@@ -1611,6 +1671,8 @@ mod tests {
                     outcome_reason: None,
                     stt_ms: 1,
                     format_ms: 1,
+                    format_provider: None,
+                    format_skip_kind: None,
                 },
             )
             .expect("更新できる");
@@ -1674,6 +1736,8 @@ mod tests {
                     outcome_reason: None,
                     stt_ms: 1,
                     format_ms: 1,
+                    format_provider: None,
+                    format_skip_kind: None,
                 },
             )
             .expect("エラーにはしない");
@@ -1815,6 +1879,73 @@ mod tests {
         db.store.insert(&draft(9)).expect("書ける");
         let newest = &db.store.recent(1, None).expect("読める")[0];
         assert_eq!(newest.style_profile.as_deref(), Some("chat.slack"));
+    }
+
+    /// 版 2 (公開済みの版が作る DB) からの移行。行を失わず、列だけ増える。
+    #[test]
+    fn a_version_two_database_gains_the_format_columns_without_losing_rows() {
+        let db = TempDb::new("migrate-v3");
+        let conn = db.store.connect().expect("開ける");
+        // 版 3 で足した列を落として、版 2 の形に戻す。
+        conn.execute_batch(
+            "ALTER TABLE sessions DROP COLUMN format_provider;
+             ALTER TABLE sessions DROP COLUMN format_skip_kind;
+             INSERT INTO sessions
+                 (started_at_ms, duration_ms, target_process, target_hwnd, raw_text,
+                  formatted_text, outcome, outcome_reason, created_at_ms, style_profile)
+             VALUES (1, 2, 'notepad.exe', 3, '生', '整形', 'fallback_formatted',
+                     'Gemini のサーバエラー (503)', 4, '');
+             PRAGMA user_version = 2;",
+        )
+        .expect("旧スキーマを作れる");
+        drop(conn);
+
+        db.store.initialize().expect("移行できる");
+        // もう一度起動しても壊れない (列を 2 度足そうとしない)。
+        db.store.initialize().expect("再初期化できる");
+        let rows = db.store.recent(10, None).expect("読める");
+        assert_eq!(rows.len(), 1, "行が消えた");
+        assert_eq!(rows[0].raw_text.as_deref(), Some("生"));
+        assert_eq!(rows[0].style_profile.as_deref(), Some(""));
+        // どの控えだったかは分からない。推測で埋めない。
+        assert_eq!(rows[0].format_provider, None);
+        assert_eq!(rows[0].format_skip_kind, None);
+    }
+
+    /// 採用した提供元と、主を採らなかった理由の種類が往復すること。
+    /// 一覧 (`search`) と 1 件 (`get`) の両方で確かめる (列の並びを共有しない)。
+    #[test]
+    fn the_adopted_provider_survives_a_round_trip() {
+        let db = TempDb::new("format-provider");
+        let mut d = draft(1);
+        d.outcome = OUTCOME_FALLBACK_FORMATTED.to_string();
+        d.format_provider = Some("groq".to_string());
+        d.format_skip_kind = Some("slow".to_string());
+        let id = db.store.insert(&d).expect("書ける");
+        let one = db.store.get(id).expect("読める").expect("ある");
+        assert_eq!(one.format_provider.as_deref(), Some("groq"));
+        assert_eq!(one.format_skip_kind.as_deref(), Some("slow"));
+        assert_eq!(db.store.recent(1, None).expect("読める")[0], one);
+
+        // 再転写で主が整形できたら、前の印を残さない。
+        db.store
+            .update_transcription(
+                id,
+                &TranscriptionUpdate {
+                    raw_text: "生",
+                    formatted_text: "整形",
+                    outcome: OUTCOME_FORMATTED,
+                    outcome_reason: None,
+                    stt_ms: 1,
+                    format_ms: 1,
+                    format_provider: Some("gemini"),
+                    format_skip_kind: None,
+                },
+            )
+            .expect("更新できる");
+        let after = db.store.get(id).expect("読める").expect("ある");
+        assert_eq!(after.format_provider.as_deref(), Some("gemini"));
+        assert_eq!(after.format_skip_kind, None);
     }
 
     #[test]

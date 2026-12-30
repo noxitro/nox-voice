@@ -35,7 +35,8 @@ const MAX_ERROR_BODY: usize = 400;
 /// **控えが無いときの値**。落ちたら生転写しか無いので、粘る価値がある。
 pub const FORMAT_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// 控え ([`crate::format_openai_compat`]) が使えるときの、主の見切り。
+/// **直列で**控え ([`crate::format_openai_compat`]) が使えるときの、主の見切り。
+/// 同時に走らせるとき (既定) は使わず、[`crate::race::TIMING`] が待ち時間を決める。
 ///
 /// # なぜ 20 秒から縮めたか (実測 2026-09-06)
 ///
@@ -202,14 +203,15 @@ impl GeminiFormatter {
             .map_err(|_| FormatError::Decode("API キーに使えない文字が含まれています".into()))?;
         key.set_sensitive(true);
 
-        let response = self
-            .client
-            .post(&self.url)
-            .header("x-goog-api-key", key)
-            .json(body)
-            .timeout(self.timeout)
-            .send()
-            .map_err(classify_transport_error)?;
+        let response = crate::stt::send_reconnecting(|| {
+            self.client
+                .post(&self.url)
+                .header("x-goog-api-key", key.clone())
+                .json(body)
+                .timeout(self.timeout)
+                .send()
+        })
+        .map_err(classify_transport_error)?;
 
         let status = response.status();
         let body = response.text().unwrap_or_default();
@@ -928,10 +930,14 @@ pub(crate) fn classify_status(status: u16, body: &str) -> FormatError {
 
 /// reqwest の送信失敗を [`FormatError`] へ落とす (主・副で共有)。
 pub(crate) fn classify_transport_error(error: reqwest::Error) -> FormatError {
+    // 控えがあると、ここの失敗は「接続できませんでした」のような短い文だけが
+    // 残る ([`provider_reason`])。どこで落ちたかはここで書いておく。
+    let detail = crate::stt::error_chain(&error);
+    log::warn!("整形の通信に失敗しました: {detail}");
     if error.is_timeout() {
         FormatError::Timeout
     } else {
-        FormatError::Network(error.to_string())
+        FormatError::Network(detail)
     }
 }
 

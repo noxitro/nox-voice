@@ -1,9 +1,12 @@
 //! 整形の**控え** — OpenAI 互換 `chat/completions` (Groq と OpenRouter)。
 //!
-//! ⚠️ **design.md R2**: ここは主 ([`crate::format::GeminiFormatter`]) が
-//! 落ちたときにだけ呼ばれる控えの段。順序は Groq → OpenRouter で、
-//! どちらも落ちれば従来どおり生転写へ落ちる
-//! ([`crate::pipeline::format_with_fallback`])。
+//! ⚠️ **design.md R2**: 主 ([`crate::format::GeminiFormatter`]) の控え。
+//! 優先順位は Groq → OpenRouter。呼び方は 2 通りある:
+//!
+//! - 同時 (既定、[`crate::race`]): 主と同じ瞬間に**毎回**呼ばれる
+//! - 直列 ([`crate::pipeline::format_with_fallback`]): 主が落ちたときだけ
+//!
+//! どちらでも、全部落ちれば生転写へ落ちる。
 //!
 //! ⚠️ **design.md R1 — プライバシー範囲がここで広がる**。R1 は Gemini に
 //! ついて書かれていたが、控えへ送るのは整形プロンプト一式、すなわち
@@ -37,12 +40,16 @@
 //! `finish_reason: "length"`** で返る (最初の測定で実際に空が返った)。
 //! だから `finish_reason` を `content` より先に見る — 順序を逆にすると、
 //! 予算切れが「空の応答」に化けて理由が追えなくなる。
+//!
+//! 予算を増やす手は採らない。Groq の 1 分あたりの枠は 8,000 トークンしか
+//! なく、広げるほど枠に当たりやすくなる。代わりに、予算切れになったときだけ
+//! 思考を減らして 1 回やり直す ([`OpenAiCompatFormatter::can_think_less`])。
 
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::config::Secret;
+use crate::config::{FormatProvider, Secret};
 use crate::format::{self, FormatError, FormatRequest, TextFormatter};
 
 /// Groq の控えのタイムアウト。
@@ -65,13 +72,19 @@ pub const GROQ_FORMAT_TIMEOUT: Duration = Duration::from_secs(8);
 /// あることが多く、0.5 秒待っても直らない。
 pub const OPENROUTER_FORMAT_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// 試し直す 1 回にかかる見込み ([`GROQ_FORMAT_TIMEOUT`] の実測の最大 1142ms)。
+///
+/// 期限 ([`OpenAiCompatFormatter::with_deadline`]) までにこれだけ残って
+/// いなければ試し直さない。間に合わない要求は、枠を減らすだけになる。
+const RETRY_ESTIMATE: Duration = Duration::from_millis(1_200);
+
 /// 提供元ごとの本文の方言。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Dialect {
     /// 素の OpenAI 互換 (Groq)。
     Plain,
     /// OpenRouter。`reasoning: { enabled: false }` を足す
-    /// (設計 §5.2: 思考ありだと p50 7.2 秒、思考なしだと 0.48 秒)。
+    /// (2026-10-18 実測: 思考ありだと p50 7.2 秒、思考なしだと 0.48 秒)。
     OpenRouter,
 }
 
@@ -84,11 +97,31 @@ pub struct OpenAiCompatFormatter {
     model: String,
     api_key: Secret,
     timeout: Duration,
-    /// ログと理由文に出す提供元の名前 ([`format::PROVIDER_GROQ`] など)。
-    provider: &'static str,
-    /// 待てば直る失敗を 1 回だけ試し直すか。
+    provider: FormatProvider,
+    /// 直る見込みのある失敗を 1 回だけ試し直すか。
     retry: bool,
+    /// 試し直しまで含めた期限 ([`Self::with_deadline`])。
+    deadline: Option<Duration>,
     dialect: Dialect,
+}
+
+/// 1 回の送信で分かったこと。
+struct Reply {
+    result: Result<String, FormatError>,
+    /// 429 のときに返る「何秒後に」(`Retry-After`)。
+    retry_after: Option<Duration>,
+    /// 残り枠 (ログ用。[`crate::stt::quota_note`])。
+    quota: String,
+}
+
+impl From<FormatError> for Reply {
+    fn from(error: FormatError) -> Self {
+        Self {
+            result: Err(error),
+            retry_after: None,
+            quota: String::new(),
+        }
+    }
 }
 
 impl OpenAiCompatFormatter {
@@ -108,8 +141,9 @@ impl OpenAiCompatFormatter {
             model: model.into(),
             api_key,
             timeout: GROQ_FORMAT_TIMEOUT,
-            provider: format::PROVIDER_GROQ,
+            provider: FormatProvider::Groq,
             retry: true,
+            deadline: None,
             dialect: Dialect::Plain,
         }
     }
@@ -127,8 +161,9 @@ impl OpenAiCompatFormatter {
             model: model.into(),
             api_key,
             timeout: OPENROUTER_FORMAT_TIMEOUT,
-            provider: format::PROVIDER_OPENROUTER,
+            provider: FormatProvider::OpenRouter,
             retry: false,
+            deadline: None,
             dialect: Dialect::OpenRouter,
         }
     }
@@ -139,40 +174,107 @@ impl OpenAiCompatFormatter {
         self
     }
 
-    /// 理由文とログに出す提供元の名前。
-    pub fn provider(&self) -> &'static str {
+    /// 試し直しまで含めた期限を決める (同時方式で使う)。
+    ///
+    /// 期限があると、429 の待ち時間は `Retry-After` に従い、待っても期限に
+    /// 間に合わないなら試し直さない。期限が無ければ (直列)
+    /// [`format::RETRY_BACKOFF`] だけ待って必ず 1 回試し直す。
+    pub fn with_deadline(mut self, deadline: Duration) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    pub fn provider(&self) -> FormatProvider {
         self.provider
     }
 
-    fn send_once(&self, request: &FormatRequest<'_>) -> Result<String, FormatError> {
+    /// 予算切れ (`finish_reason: "length"`) を、思考を減らしてやり直せるか。
+    ///
+    /// `reasoning_effort` を受け付けるモデルは限られ、モデル名は利用者が
+    /// 変えられる。使えると公式に書いてある gpt-oss だけに送る
+    /// (<https://console.groq.com/docs/reasoning>)。
+    ///
+    /// **最初から減らしはしない。** 控えを選んだときの忠実さの実測は既定の
+    /// 思考量で取ったもので、減らしたときの質は測っていない。
+    fn can_think_less(&self, error: &FormatError) -> bool {
+        self.dialect == Dialect::Plain
+            && self.model.starts_with("openai/gpt-oss")
+            && matches!(error, FormatError::Incomplete { reason } if reason == "length")
+    }
+
+    /// 試し直すまでに待つ時間。何度投げても同じ失敗なら `None`。
+    fn retry_wait(&self, error: &FormatError, retry_after: Option<Duration>) -> Option<Duration> {
+        if self.can_think_less(error) {
+            // 混雑ではないので、待つ理由が無い。
+            Some(Duration::ZERO)
+        } else if format::is_retryable(error) {
+            let told = self.deadline.and(retry_after);
+            Some(told.unwrap_or(format::RETRY_BACKOFF))
+        } else {
+            None
+        }
+    }
+
+    /// 待ってから試し直しても期限に間に合うか。期限が無ければ (直列) いつでも。
+    fn retry_fits(&self, elapsed: Duration, wait: Duration) -> bool {
+        match self.deadline {
+            Some(deadline) => elapsed + wait + RETRY_ESTIMATE <= deadline,
+            None => true,
+        }
+    }
+
+    fn send_once(&self, body: &Value, timeout: Duration) -> Reply {
         // キーはヘッダのみ。URL クエリには絶対に載せない。
         // sensitive 指定でログ/デバッグ出力から除外させる (主と同じ扱い)。
-        let mut auth =
+        let Ok(mut auth) =
             reqwest::header::HeaderValue::from_str(&format!("Bearer {}", self.api_key.expose()))
-                .map_err(|_| {
-                    FormatError::Decode("API キーに使えない文字が含まれています".into())
-                })?;
+        else {
+            return FormatError::Decode("API キーに使えない文字が含まれています".into()).into();
+        };
         auth.set_sensitive(true);
 
-        let response = self
-            .client
-            .post(&self.url)
-            .header(reqwest::header::AUTHORIZATION, auth)
-            .json(&build_request(&self.model, request, self.dialect))
-            .timeout(self.timeout)
-            .send()
-            .map_err(format::classify_transport_error)?;
+        let sent = crate::stt::send_reconnecting(|| {
+            self.client
+                .post(&self.url)
+                .header(reqwest::header::AUTHORIZATION, auth.clone())
+                .json(body)
+                .timeout(timeout)
+                .send()
+        });
+        let response = match sent {
+            Ok(response) => response,
+            Err(e) => return format::classify_transport_error(e).into(),
+        };
 
         let status = response.status();
+        let quota = crate::stt::quota_note(response.headers());
+        let retry_after = retry_after(response.headers());
         // 本文を読み切るまでが所要時間。OpenRouter はヘッダを先に返して
-        // 空白でつなぎ続けることがある (設計 §5.2)。
+        // 空白でつなぎ続けることがある (design.md「整形を同時に走らせる」)。
         let body = response.text().unwrap_or_default();
 
-        if status.is_success() {
-            return parse_response(&body);
+        Reply {
+            result: if status.is_success() {
+                parse_response(&body)
+            } else {
+                Err(format::classify_status(status.as_u16(), &body))
+            },
+            retry_after,
+            quota,
         }
-        Err(format::classify_status(status.as_u16(), &body))
     }
+}
+
+/// `Retry-After` を読む。Groq は秒数で返す。日付の形は使わない (無いものとする)。
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let seconds: f64 = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Duration::try_from_secs_f64(seconds).ok()
 }
 
 impl TextFormatter for OpenAiCompatFormatter {
@@ -184,33 +286,58 @@ impl TextFormatter for OpenAiCompatFormatter {
             return Err(FormatError::Empty);
         }
 
-        let provider = self.provider;
+        let provider = self.provider.name();
         let started = Instant::now();
+        let mut body = build_request(&self.model, request, self.dialect);
         let mut attempt = 0;
         loop {
             attempt += 1;
-            match self.send_once(request) {
+            // 期限があるなら、2 回目は残り時間で切る。
+            let timeout = match self.deadline {
+                Some(deadline) => self.timeout.min(deadline.saturating_sub(started.elapsed())),
+                None => self.timeout,
+            };
+            let reply = self.send_once(&body, timeout);
+            let error = match reply.result {
                 Ok(text) => {
                     // 本文は出さない。文字数と所要時間だけ (R1)。
                     log::info!(
-                        "控え ({provider}) で整形完了: {} 文字 → {} 文字 / {} ms / 試行 {attempt} 回",
+                        "控え ({provider}) で整形完了: {} 文字 → {} 文字 / {} ms / 試行 {attempt} 回{}",
                         request.raw.chars().count(),
                         text.chars().count(),
-                        started.elapsed().as_millis()
+                        started.elapsed().as_millis(),
+                        reply.quota
                     );
                     return Ok(text);
                 }
-                Err(e) if self.retry && attempt == 1 && format::is_retryable(&e) => {
-                    // `{e}` (Display) は文面に「Gemini」を焼き込んでいるので
-                    // 使わない。控えの失敗を「Gemini の…」と書くと嘘になる。
-                    log::warn!(
-                        "控え ({provider}) の整形を再試行します ({})",
-                        format::provider_reason(&e, provider)
-                    );
-                    std::thread::sleep(format::RETRY_BACKOFF);
-                }
-                Err(e) => return Err(e),
+                Err(e) => e,
+            };
+
+            // 試し直すのは 1 回だけ。
+            if !self.retry || attempt > 1 {
+                return Err(error);
             }
+            let Some(wait) = self.retry_wait(&error, reply.retry_after) else {
+                return Err(error);
+            };
+            // `{error}` (Display) は文面に「Gemini」を焼き込んでいるので
+            // 使わない。控えの失敗を「Gemini の…」と書くと嘘になる。
+            let reason = format::provider_reason(&error, provider);
+            if !self.retry_fits(started.elapsed(), wait) {
+                log::warn!(
+                    "控え ({provider}) は期限に間に合わないため再試行しません ({reason}){}",
+                    reply.quota
+                );
+                return Err(error);
+            }
+            log::warn!(
+                "控え ({provider}) の整形を再試行します ({reason}){}",
+                reply.quota
+            );
+            if self.can_think_less(&error) {
+                body["reasoning_effort"] = json!("low");
+            }
+            std::thread::sleep(wait);
         }
     }
 }
@@ -233,7 +360,7 @@ fn build_request(model: &str, request: &FormatRequest<'_>, dialect: Dialect) -> 
         "max_tokens": format::max_output_tokens(request.raw)
     });
     if dialect == Dialect::OpenRouter {
-        // 思考ありだと p50 7.2 秒、思考なしだと 0.48 秒 (設計 §5.2)。
+        // 思考ありだと p50 7.2 秒、思考なしだと 0.48 秒 (2026-10-18 実測)。
         // `effort: "low"` は思考トークンが減らず中間が無かったので、切る。
         body["reasoning"] = json!({ "enabled": false });
     }
@@ -550,6 +677,160 @@ mod tests {
         assert!(server.requests().is_empty(), "キーが無いのに送信している");
     }
 
+    // --- 予算切れのやり直し ---
+
+    /// 思考だけで予算を使い切ったら、思考を減らして 1 回だけやり直す。
+    /// **1 回目は減らさない** (減らしたときの質は測っていない)。
+    #[test]
+    fn a_token_cutoff_is_retried_once_with_less_thinking() {
+        let server = TestServer::start(vec![
+            CannedResponse::ok(body("", "length")),
+            CannedResponse::ok(body("整形後", "stop")),
+        ]);
+        let text = formatter(&server, "k").format(&req("生転写")).expect("成功する");
+        assert_eq!(text, "整形後");
+
+        let sent: Vec<Value> = server
+            .requests()
+            .iter()
+            .map(|r| serde_json::from_slice(&r.body).expect("JSON"))
+            .collect();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].get("reasoning_effort").is_none(), "{}", sent[0]);
+        assert_eq!(sent[1]["reasoning_effort"], "low");
+        // 変えるのは思考量だけ。プロンプトと予算は 1 回目と同じ。
+        let mut second = sent[1].clone();
+        second.as_object_mut().expect("object").remove("reasoning_effort");
+        assert_eq!(second, sent[0]);
+    }
+
+    #[test]
+    fn a_second_token_cutoff_is_reported_as_is() {
+        let server = TestServer::start(vec![
+            CannedResponse::ok(body("", "length")),
+            CannedResponse::ok(body("途中まで", "length")),
+            CannedResponse::ok(body("来ないはず", "stop")),
+        ]);
+        assert_eq!(
+            formatter(&server, "k").format(&req("生転写")),
+            Err(FormatError::Incomplete {
+                reason: "length".to_string()
+            })
+        );
+        assert_eq!(server.request_count(), 2);
+    }
+
+    /// `reasoning_effort` を受け付けると分かっているモデルにしか送らない。
+    /// 知らないモデルに送ると、予算切れが 400 に化けて理由が追えなくなる。
+    #[test]
+    fn a_cutoff_is_final_for_models_without_the_lever() {
+        let responses = || {
+            vec![
+                CannedResponse::ok(body("", "length")),
+                CannedResponse::ok(body("来ないはず", "stop")),
+            ]
+        };
+        let server = TestServer::start(responses());
+        let other = OpenAiCompatFormatter::groq(client(), server.url(), "qwen/x", Secret::new("k"));
+        assert!(other.format(&req("生転写")).is_err());
+        assert_eq!(server.request_count(), 1);
+
+        // OpenRouter は同じ名前のモデルでも、思考を切ってあるうえ再試行しない。
+        let server = TestServer::start(responses());
+        let openrouter = OpenAiCompatFormatter::openrouter(
+            client(),
+            server.url(),
+            "openai/gpt-oss-20b:free",
+            Secret::new("k"),
+        );
+        assert!(openrouter.format(&req("生転写")).is_err());
+        assert_eq!(server.request_count(), 1);
+    }
+
+    // --- 期限つきの再試行 (同時方式) ---
+
+    fn sequential_and_racing() -> [OpenAiCompatFormatter; 2] {
+        let groq = || {
+            let model = "openai/gpt-oss-20b";
+            OpenAiCompatFormatter::groq(client(), "http://127.0.0.1:1", model, Secret::new("k"))
+        };
+        [groq(), groq().with_deadline(Duration::from_secs(8))]
+    }
+
+    /// 期限があれば、429 が教える待ち時間に従う。直列の挙動は変えない。
+    #[test]
+    fn the_wait_before_a_retry_depends_on_the_failure() {
+        let [sequential, racing] = sequential_and_racing();
+        let limited = FormatError::RateLimited("slow down".into());
+        let told = Some(Duration::from_millis(50));
+        let fixed = Some(format::RETRY_BACKOFF);
+        assert_eq!(racing.retry_wait(&limited, told), told);
+        assert_eq!(racing.retry_wait(&limited, None), fixed);
+        assert_eq!(sequential.retry_wait(&limited, told), fixed);
+
+        let cutoff = FormatError::Incomplete { reason: "length".into() };
+        for formatter in [sequential, racing] {
+            assert_eq!(formatter.retry_wait(&cutoff, None), Some(Duration::ZERO));
+            assert_eq!(formatter.retry_wait(&FormatError::Empty, told), None);
+        }
+    }
+
+    #[test]
+    fn a_retry_must_fit_in_the_deadline() {
+        let [sequential, racing] = sequential_and_racing();
+        let ms = Duration::from_millis;
+        // 1 秒経過 + 待ち 5.8 秒 + 見込み 1.2 秒 = ちょうど 8 秒。
+        assert!(racing.retry_fits(ms(1_000), ms(5_800)));
+        assert!(!racing.retry_fits(ms(1_000), ms(5_801)));
+        assert!(!racing.retry_fits(ms(7_000), Duration::ZERO));
+        assert!(sequential.retry_fits(ms(60_000), ms(60_000)));
+    }
+
+    /// ヘッダの待ち時間が判断まで届いていること。間に合わないなら試し直さず、
+    /// すぐ失敗を返す (ほかの社の結果を採れるようにする)。
+    #[test]
+    fn with_a_deadline_only_a_retry_that_fits_is_sent() {
+        for (header, sent) in [("0.05", 2), ("60", 1)] {
+            let server = TestServer::start(vec![
+                CannedResponse::status(429, "slow down").with_header("retry-after", header),
+                CannedResponse::ok(body("整形後", "stop")),
+            ]);
+            let result = formatter(&server, "k")
+                .with_deadline(Duration::from_secs(8))
+                .format(&req("生転写"));
+            assert_eq!(result.is_ok(), sent == 2, "{header}: {result:?}");
+            assert_eq!(server.request_count(), sent, "{header}");
+        }
+    }
+
+    /// 直列の挙動は変えない: `Retry-After` を見ず、0.5 秒で 1 回試し直す。
+    #[test]
+    fn without_a_deadline_the_backoff_is_fixed() {
+        let server = TestServer::start(vec![
+            CannedResponse::status(429, "slow down").with_header("retry-after", "60"),
+            CannedResponse::ok(body("整形後", "stop")),
+        ]);
+        let started = Instant::now();
+        assert!(formatter(&server, "k").format(&req("生転写")).is_ok());
+        let took = started.elapsed();
+        assert!(took >= format::RETRY_BACKOFF && took < Duration::from_secs(5), "{took:?}");
+    }
+
+    #[test]
+    fn retry_after_accepts_seconds_only() {
+        let parse = |value: &str| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(reqwest::header::RETRY_AFTER, value.parse().expect("ヘッダ値"));
+            retry_after(&headers)
+        };
+        assert_eq!(parse("2"), Some(Duration::from_secs(2)));
+        assert_eq!(parse("0.5"), Some(Duration::from_millis(500)));
+        for bad in ["Wed, 21 Oct 2026 07:28:00 GMT", "-1", "NaN", "inf", ""] {
+            assert_eq!(parse(bad), None, "{bad}");
+        }
+        assert_eq!(retry_after(&reqwest::header::HeaderMap::new()), None);
+    }
+
     // --- OpenRouter ---
 
     #[test]
@@ -596,18 +877,18 @@ mod tests {
         assert_eq!(
             OpenAiCompatFormatter::openrouter(client(), "http://x", "m", Secret::default())
                 .provider(),
-            "OpenRouter"
+            FormatProvider::OpenRouter
         );
         let server = TestServer::start(vec![CannedResponse::status(429, "free limit")]);
         let f = openrouter(&server, "k");
         let err = f.format(&req("生転写")).expect_err("失敗する");
-        let limited = format::provider_reason(&err, f.provider());
+        let limited = format::provider_reason(&err, f.provider().name());
         assert_eq!(limited, "OpenRouter のレート制限に達しました");
 
         let missing = openrouter(&server, "");
         let err = missing.format(&req("生転写")).expect_err("失敗する");
         assert_eq!(err, FormatError::MissingApiKey);
-        let unset = format::provider_reason(&err, missing.provider());
+        let unset = format::provider_reason(&err, missing.provider().name());
         assert_eq!(unset, "OpenRouter の API キーが未設定です");
         for r in [&limited, &unset] {
             assert!(!r.contains("Groq") && !r.contains("Gemini"), "{r}");
@@ -619,8 +900,9 @@ mod tests {
     #[test]
     fn groq_keeps_its_name_retry_and_timeout() {
         let f = OpenAiCompatFormatter::groq(client(), "http://x", "m", Secret::default());
-        assert_eq!(f.provider(), "Groq");
+        assert_eq!(f.provider(), FormatProvider::Groq);
         assert!(f.retry);
+        assert_eq!(f.deadline, None, "直列の再試行に期限が付いている");
         assert_eq!(f.timeout, GROQ_FORMAT_TIMEOUT);
         assert_eq!(f.dialect, Dialect::Plain);
         let o = OpenAiCompatFormatter::openrouter(client(), "http://x", "m", Secret::default());
@@ -671,7 +953,7 @@ mod tests {
     /// 実 API 疎通 (OpenRouter)。[`live_groq_formatting`] と同じ文・同じ検査。
     ///
     /// キーは `NOX_OPENROUTER_API_KEY`、無ければ**このテストに限って**
-    /// `OPENROUTER_API_KEY` を読む (アプリ本体は素の名前を読まない。設計 §6)。
+    /// `OPENROUTER_API_KEY` を読む (アプリ本体は素の名前を読まない)。
     /// キーの値は表示しない。
     ///
     /// - `NOX_OPENROUTER_MODEL`: 試すモデル (既定は

@@ -61,7 +61,7 @@ pub const DEFAULT_OPENROUTER_CHAT_ENDPOINT: &str = "https://openrouter.ai/api/v1
 ///
 /// 設計案の既定 `nvidia/nemotron-3-super-120b-a12b:free` は、2026-11-21 時点で
 /// 公開のモデル一覧 (`GET /api/v1/models`) から消えていた (`:free` はよく
-/// 入れ替わる。設計 §6)。差し替え候補として、一覧で思考が「必須でない」
+/// 入れ替わる)。差し替え候補として、一覧で思考が「必須でない」
 /// ことを確かめた 3 つを測るつもりだったが、**開発機のキーが 401
 /// (API key expired) を返し、1 回も整形できなかった**:
 ///
@@ -188,6 +188,24 @@ pub enum FormatProvider {
 }
 
 impl FormatProvider {
+    /// 履歴の `format_provider` 列に入れる印 (serde の表記と同じ)。
+    pub fn id(self) -> &'static str {
+        match self {
+            FormatProvider::Gemini => "gemini",
+            FormatProvider::Groq => "groq",
+            FormatProvider::OpenRouter => "openrouter",
+        }
+    }
+
+    /// 理由文とログに出す名前。
+    pub fn name(self) -> &'static str {
+        match self {
+            FormatProvider::Gemini => crate::format::PROVIDER_GEMINI,
+            FormatProvider::Groq => crate::format::PROVIDER_GROQ,
+            FormatProvider::OpenRouter => crate::format::PROVIDER_OPENROUTER,
+        }
+    }
+
     /// 利用者向けの項目名 (エラー文に使う)。
     pub fn field_label(self) -> &'static str {
         match self {
@@ -337,7 +355,8 @@ const ENV_GEMINI_KEY: &str = "GEMINI_API_KEY";
 ///
 /// **素の `OPENROUTER_API_KEY` は読まない。** 開発機などでは他の道具がその名前に
 /// 別のアカウントのキーを入れていることがあり、環境変数は設定ファイルより
-/// 優先されるので、設定画面で入れたキーに黙って勝ってしまう (設計 §6)。
+/// 優先されるので、設定画面で入れたキーに黙って勝ってしまう
+/// (design.md「整形の第3段に OpenRouter を置く」)。
 const ENV_OPENROUTER_KEY: &str = "NOX_OPENROUTER_API_KEY";
 
 /// キーを書く `.env` のファイル名。`config.json` と同じフォルダに置く。
@@ -623,15 +642,25 @@ pub struct Config {
     pub gemini_endpoint: String,
     pub stt_model: String,
     pub format_model: String,
-    /// 主 (Gemini) が落ちたとき、控え (Groq) で整形をやり直すか。
+    /// 控えをいつ呼ぶか。既定は主と同時 ([`FormatStrategy::Parallel`])。
+    ///
+    /// 控えが 1 つも無いときはどちらでも同じ (主だけを待つ)。
+    /// フィールド単位の `#[serde(default)]` が要る理由は下の
+    /// [`Self::format_fallback_enabled`] と同じ。
+    #[serde(default)]
+    pub format_strategy: FormatStrategy,
+    /// 控え (Groq) を整形に参加させるか。
     ///
     /// **既定は有効。** 2026-09-05 に Gemini の 503 が続き、その日の録音
     /// 7 件すべてが整形されず生転写のままになった (design.md R2)。
-    /// 無効にすると従来どおり 1 段のまま、失敗は生転写へ落ちる。
+    /// 無効にすると Groq は整形に使わない (OpenRouter のキーも無ければ、
+    /// 失敗は生転写へ落ちる)。
     ///
     /// ⚠️ 有効な間は、整形プロンプト一式 (生転写・辞書・文体指示、および
     /// deep context が ON なら**画面のテキスト**) が Groq へも行く。
-    /// 音声は既に Groq が受け取っているが、画面テキストは新規の送信先になる。
+    /// [`Self::format_strategy`] が既定 (同時) なら**毎回**、直列なら主が
+    /// 落ちたときだけ。音声は既に Groq が受け取っているが、画面テキストは
+    /// 新規の送信先になる。
     ///
     /// フィールド単位の `#[serde(default = "...")]` が要る: 旧い設定ファイルに
     /// この項目が無く、コンテナ側の default では拾えないため。
@@ -722,6 +751,7 @@ impl Default for Config {
             gemini_endpoint: DEFAULT_GEMINI_ENDPOINT.to_string(),
             stt_model: DEFAULT_STT_MODEL.to_string(),
             format_model: DEFAULT_FORMAT_MODEL.to_string(),
+            format_strategy: FormatStrategy::default(),
             format_fallback_enabled: true,
             groq_format_model: DEFAULT_GROQ_FORMAT_MODEL.to_string(),
             groq_chat_endpoint: DEFAULT_GROQ_CHAT_ENDPOINT.to_string(),
@@ -731,6 +761,20 @@ impl Default for Config {
             format_rules: String::new(),
         }
     }
+}
+
+/// 整形で控えをいつ呼ぶか (design.md「整形を同時に走らせる」)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FormatStrategy {
+    /// 主と控えへ同時に投げ、主が遅い・落ちたときは届いている控えを採る
+    /// ([`crate::race`])。
+    ///
+    /// ⚠️ 整形プロンプト一式が、控えにも**毎回**行く。
+    #[default]
+    Parallel,
+    /// 主が落ちてから控えを順に呼ぶ ([`crate::pipeline::format_with_fallback`])。
+    Sequential,
 }
 
 /// ローカル STT (whisper.cpp) の使い方。
@@ -1314,7 +1358,9 @@ pub struct ConfigView {
     pub typing_speed_chars_per_min: u32,
     pub stt_model: String,
     pub format_model: String,
-    /// 主が落ちたときに控え (Groq) で整形し直すか。
+    /// 控えをいつ呼ぶか (主と同時 / 主が落ちてから)。
+    pub format_strategy: FormatStrategy,
+    /// 控え (Groq) を整形に参加させるか。
     pub format_fallback_enabled: bool,
     pub groq_format_model: String,
     /// 第 2 の控え (OpenRouter) の整形モデル。
@@ -1427,6 +1473,7 @@ impl ConfigView {
             typing_speed_chars_per_min: c.typing_speed_chars_per_min,
             stt_model: c.stt_model.clone(),
             format_model: c.format_model.clone(),
+            format_strategy: c.format_strategy,
             format_fallback_enabled: c.format_fallback_enabled,
             groq_format_model: c.groq_format_model.clone(),
             openrouter_format_model: c.openrouter_format_model.clone(),
@@ -1501,6 +1548,7 @@ pub struct ConfigPatch {
     pub format_model: Option<String>,
     pub groq_endpoint: Option<String>,
     pub gemini_endpoint: Option<String>,
+    pub format_strategy: Option<FormatStrategy>,
     pub format_fallback_enabled: Option<bool>,
     pub groq_format_model: Option<String>,
     pub groq_chat_endpoint: Option<String>,
@@ -1581,6 +1629,7 @@ impl fmt::Debug for ConfigPatch {
             .field("format_model", &self.format_model)
             .field("groq_endpoint", &self.groq_endpoint)
             .field("gemini_endpoint", &self.gemini_endpoint)
+            .field("format_strategy", &self.format_strategy)
             .field("format_fallback_enabled", &self.format_fallback_enabled)
             .field("groq_format_model", &self.groq_format_model)
             .field("groq_chat_endpoint", &self.groq_chat_endpoint)
@@ -2079,6 +2128,9 @@ impl Config {
         }
         if let Some(v) = patch.gemini_endpoint {
             self.gemini_endpoint = non_empty_or(v, DEFAULT_GEMINI_ENDPOINT);
+        }
+        if let Some(v) = patch.format_strategy {
+            self.format_strategy = v;
         }
         if let Some(v) = patch.format_fallback_enabled {
             self.format_fallback_enabled = v;
@@ -3355,6 +3407,28 @@ mod tests {
         assert!(cfg.format_fallback_enabled);
         assert_eq!(cfg.groq_format_model, DEFAULT_GROQ_FORMAT_MODEL);
         assert_eq!(cfg.groq_chat_endpoint, DEFAULT_GROQ_CHAT_ENDPOINT);
+    }
+
+    /// 既定は同時。項目が無い (この機能より前の) 設定ファイルにも届くこと。
+    #[test]
+    fn formatting_runs_in_parallel_unless_the_user_opts_out() {
+        assert_eq!(Config::default().format_strategy, FormatStrategy::Parallel);
+        let old: Config = serde_json::from_str(r#"{"language":"ja"}"#).expect("読める");
+        assert_eq!(old.format_strategy, FormatStrategy::Parallel);
+
+        // 画面は "sequential" を送る。保存して読み直しても残ること。
+        let patch: ConfigPatch =
+            serde_json::from_str(r#"{"format_strategy":"sequential"}"#).expect("読める");
+        let mut cfg = Config::default();
+        cfg.apply(patch);
+        assert_eq!(cfg.format_strategy, FormatStrategy::Sequential);
+        let saved = serde_json::to_string(&cfg).expect("書ける");
+        let reloaded: Config = serde_json::from_str(&saved).expect("読める");
+        assert_eq!(reloaded.format_strategy, FormatStrategy::Sequential);
+
+        // 触っていない項目は、ほかの保存で既定へ戻らない。
+        cfg.apply(ConfigPatch::default());
+        assert_eq!(cfg.format_strategy, FormatStrategy::Sequential);
     }
 
     #[test]
@@ -4827,7 +4901,8 @@ mod tests {
 
     #[test]
     fn the_openrouter_key_is_read_only_under_the_nox_name() {
-        // 素の OPENROUTER_API_KEY は他の道具のキーでありうる (設計 §6)。
+        // 素の OPENROUTER_API_KEY は他の道具のキーでありうる
+        // ([`ENV_OPENROUTER_KEY`] の doc)。
         assert_eq!(ENV_OPENROUTER_KEY, "NOX_OPENROUTER_API_KEY");
         // 3 社とも .env / config.json の欄が引ける (debug_assert に当たらない)。
         let mut cfg = Config::default();

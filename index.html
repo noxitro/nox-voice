@@ -460,15 +460,33 @@
                   >
                   <p class="model-test" id="format-model-result" aria-live="polite" hidden></p>
                 </div>
+                <!-- 控えをいつ呼ぶか (config::FormatStrategy)。既定の「同時」では控えにも
+                     毎回送るので、選ぶ場所のすぐ下でそう言う。 -->
+                <label class="field">
+                  <span>控えに頼むタイミング</span>
+                  <select id="format-strategy" aria-describedby="format-strategy-note">
+                    <option value="parallel">Gemini と同時に頼む(既定・待ち時間が短い)</option>
+                    <option value="sequential">Gemini が失敗してから頼む</option>
+                  </select>
+                </label>
+                <p class="hint" id="format-strategy-note">
+                  「同時に頼む」では、Gemini が 2 秒以内に返せばそれを使い、まだなら届いている控えの
+                  結果を使います(待つのは最長 8 秒)。そのため<strong>控えにも、録音のたびに整形の
+                  指示一式が送られ</strong>、控えの無料枠も録音のたびに減ります。「失敗してから頼む」では
+                  控えへ送るのは Gemini が使えなかった録音だけですが、Gemini が黙り込んだときは 6 秒
+                  待ってから頼みます。
+                </p>
                 <label class="checkbox">
                   <input type="checkbox" id="format-fallback-enabled" />
-                  <span>Gemini が使えないときは Groq で整形する(控え)</span>
+                  <span>Groq も整形に使う(控え)</span>
                 </label>
                 <p class="hint">
-                  <strong>控えへ送るのは整形の指示一式</strong>です。生転写・辞書・文体指示に
-                  加え、画面コンテキストがオンなら<strong>画面のテキストも Groq へ送られます</strong>。
-                  音声は既に Groq(音声認識)へ送っていますが、画面のテキストは新しい送信先に
-                  なります。オフにすると、Gemini が落ちたときは生転写がそのまま使われます。
+                  <strong>Groq へ送るのは整形の指示一式</strong>です。生転写・辞書・文体指示に
+                  加え、画面コンテキストがオンなら<strong>画面のテキストも Groq へ送られます</strong>
+                  (「同時に頼む」では<strong>録音のたび</strong>)。音声は既に Groq(音声認識)へ送って
+                  いますが、画面のテキストは新しい送信先になります。オフにすると Groq には整形を頼まず、
+                  Gemini が落ちたときは生転写がそのまま使われます(OpenRouter のキーがあれば
+                  OpenRouter に頼みます)。
                 </p>
                 <div class="field">
                   <label class="field-label" for="groq-format-model">控えの整形モデル(Groq)</label>
@@ -487,7 +505,7 @@
                   </div>
                   <datalist id="groq-format-model-candidates"></datalist>
                   <small class="field-note" id="groq-format-model-note"
-                    >上の控えがオンのとき、Gemini が使えなかった録音の整形にだけ使います。空にすると既定(<code
+                    >上の控えがオンのとき、Groq に頼む整形に使います。空にすると既定(<code
                       data-default-model="groq"
                     ></code
                     >)に戻ります。推論モデルなので、変更したら「試す」で所要時間を確かめてください。</small
@@ -497,9 +515,11 @@
                 <!-- 第 2 の控え (OpenRouter)。専用のトグルは無く、キーを入れたときだけ
                      参加する。候補と既定名は ConfigView (OPENROUTER_FORMAT_MODEL_CANDIDATES)。 -->
                 <p class="hint">
-                  <strong>OpenRouter の API キーを入れると</strong>、Gemini(と上の Groq)が使えなかった
-                  録音で、整形の指示一式(生転写・辞書・文体指示、画面コンテキストがオンなら
-                  <strong>画面のテキスト</strong>)が <strong>OpenRouter と、その先のモデル提供元へ送られます</strong>。
+                  <strong>OpenRouter の API キーを入れると</strong>、OpenRouter も控えに加わり、
+                  整形の指示一式(生転写・辞書・文体指示、画面コンテキストがオンなら
+                  <strong>画面のテキスト</strong>)が <strong>OpenRouter と、その先のモデル提供元へ送られます</strong>
+                  (「同時に頼む」では<strong>録音のたび</strong>、「失敗してから頼む」では Gemini と
+                  上の Groq が使えなかった録音だけ)。
                   無料モデルでは、提供元が送信内容を記録して製品の改善に使う場合があります。
                   キーが空なら OpenRouter には何も送りません。
                 </p>
@@ -522,8 +542,8 @@
                   </div>
                   <datalist id="openrouter-format-model-candidates"></datalist>
                   <small class="field-note" id="openrouter-format-model-note"
-                    >OpenRouter のキーがあるとき、Gemini と Groq の両方が使えなかった録音の整形にだけ
-                    使います(Groq の控えをオフにしていれば Gemini の次)。空にすると既定(<code
+                    >OpenRouter のキーがあるとき、OpenRouter に頼む整形に使います。結果を採るのは、
+                    Gemini と Groq の結果が無いときだけです。空にすると既定(<code
                       data-default-model="openrouter"
                     ></code
                     >)に戻ります。無料(<code>:free</code>)のモデルはよく入れ替わるので、
