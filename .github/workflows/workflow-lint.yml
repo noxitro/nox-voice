@@ -1,4 +1,6 @@
-# ワークフローの静的検査 (actionlint と、スクリプトの ruff)。本体は noxitro/github-templates の共通ワークフロー。
+# ワークフローの静的検査 (actionlint と、スクリプトの ruff・shellcheck)。本体は noxitro/github-templates の共通ワークフロー。
+# paths の *.sh・*.bash は、シェルスクリプトだけを変えたときにも shellcheck を走らせるため
+# (拡張子の無いスクリプトだけの変更では走らない)。
 name: Workflow lint
 
 on:
@@ -6,9 +8,13 @@ on:
     branches: ['**']
     paths:
       - '.github/**'
+      - '**.sh'
+      - '**.bash'
   pull_request:
     paths:
       - '.github/**'
+      - '**.sh'
+      - '**.bash'
   workflow_dispatch:
 
 permissions:
@@ -19,3 +25,4 @@ jobs:
     uses: noxitro/github-templates/.github/workflows/workflow-lint.yml@main
     # with:
     #   python-paths: ".github/scripts scripts"   # ruff で見るパス。空文字なら ruff を走らせない
+    #   shellcheck: error                          # 既定は warn (警告だけ)。直し終えたら error、止めるなら off
