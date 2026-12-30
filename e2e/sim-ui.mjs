@@ -1367,6 +1367,59 @@ async function main() {
     };
   });
 
+  // --- U9c: 控えで整形した行は、どこが整形したかを言う
+  //
+  // 記録の無い古い行で提供元を推し量らない。結果の但し書きは「遅かった」と
+  // 「落ちた」を分ける — 混ぜると、健全な主を障害だと読み違える。
+  await check("U9c 控えで整形した行は提供元を出し、結果の但し書きは「遅かった」と「使えなかった」を分ける", async () => {
+    const r = await cdp.run(`
+      const m = window.__NOX_MOCK__;
+      const fallback = (extra) => ({ outcome: "fallback_formatted", outcome_reason: "Gemini の理由", ...extra });
+      m.historyOverrides = {
+        1000: fallback({ format_provider: "groq", format_skip_kind: "slow" }),
+        999: fallback({ format_provider: "openrouter", format_skip_kind: "failed" }),
+        998: fallback({ format_provider: null, format_skip_kind: null }),
+      };
+      m.emit("nox://history", null);
+      await new Promise((r) => setTimeout(r, 250));
+      const badges = [...document.querySelectorAll("#history-list .history-item")].slice(0, 4).map((li) => {
+        const b = li.querySelector(".badge");
+        return [li.dataset.id, b.textContent, b.dataset.kind].join("/");
+      });
+      m.historyOverrides = {};
+      m.emit("nox://history", null);
+      const shown = [];
+      for (const [provider, kind] of [["groq", "slow"], ["openrouter", "failed"]]) {
+        m.emit("nox://result", {
+          raw_text: "生", text: "整", outcome: { kind: "fallback_formatted", reason: "Gemini の理由" },
+          degraded: false, stt_ms: 1, format_ms: 1, total_ms: 2, target_process: "code.exe", target_hwnd: 1,
+          duration_ms: 1000, injected: true, inject_outcome: "injected", clipboard_state: "restored_original",
+          lost_clipboard_formats: [], style_profile: null, format_provider: provider, format_skip_kind: kind,
+        });
+        await new Promise((r) => setTimeout(r, 50));
+        const note = document.getElementById("degraded-note");
+        shown.push([document.getElementById("outcome-badge").textContent, note.hidden, note.textContent].join("/"));
+      }
+      return { badges, shown };
+    `);
+    return {
+      ok:
+        JSON.stringify(r.badges) ===
+          JSON.stringify([
+            "1000/Groq で整形/fallback",
+            "999/OpenRouter で整形/fallback",
+            "998/控えで整形/fallback",
+            "997/整形済/formatted",
+          ]) &&
+        JSON.stringify(r.shown) ===
+          JSON.stringify([
+            "Groq で整形/false/主の整形が遅かったため控えの結果を使いました: Gemini の理由",
+            "OpenRouter で整形/false/主の整形が使えなかったため控えで整形しました: Gemini の理由",
+          ]),
+      detail: JSON.stringify(r),
+    };
+  });
+
   // --- U10: エラー帯は区画を切り替えても残る
   //
   // 区画の中に置くと、別の区画へ移った瞬間に失敗の報せが消える。
@@ -2351,6 +2404,31 @@ async function main() {
         r.cleared.disabled === true &&
         r.cleared.note.includes("消しました") &&
         r.cleared.langKept,
+      detail: JSON.stringify(r),
+    };
+  });
+
+  await check("U22d 控えに頼むタイミング: 保存値が出て、変えて保存すると送られて残る。同時では毎回送ることを隣で言う", async () => {
+    const r = await cdp.run(`
+      const m = window.__NOX_MOCK__;
+      const select = document.getElementById("format-strategy");
+      const note = document.getElementById(select.getAttribute("aria-describedby"));
+      const initial = select.value;
+      const saved = [];
+      for (const value of ["sequential", "parallel"]) {
+        select.value = value;
+        document.getElementById("settings-form").requestSubmit();
+        await new Promise((r) => setTimeout(r, 250));
+        saved.push([m.lastPatch.format_strategy, m.config.format_strategy, select.value].join("/"));
+      }
+      return { initial, saved, note: note.textContent.replace(/\\s+/g, "") };
+    `);
+    return {
+      ok:
+        r.initial === "parallel" &&
+        JSON.stringify(r.saved) ===
+          JSON.stringify(["sequential/sequential/sequential", "parallel/parallel/parallel"]) &&
+        r.note.includes("控えにも、録音のたびに整形の指示一式が送られ"),
       detail: JSON.stringify(r),
     };
   });

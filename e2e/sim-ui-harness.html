@@ -158,6 +158,7 @@
           typing_speed_chars_per_min: 300,
           stt_model: "whisper-large-v3-turbo",
           format_model: "gemini-2.5-flash",
+          format_strategy: "parallel",
           // 控え (Groq) の整形。既定 ON なので、ここを false にすると
           // 「既定 ON」の検査ができなくなる (自動学習と同じ理由)。
           format_fallback_enabled: true,
@@ -236,6 +237,9 @@
           clipboard_state: "restored_original",
           has_audio: false,
           created_at_ms: 1756200000000 - id * 60000,
+          format_provider: "gemini",
+          format_skip_kind: null,
+          ...mock.historyOverrides[id],
         });
 
         const mock = {
@@ -253,6 +257,8 @@
           dictPromptCap: 2,
           /** get_history が返す件数。50 でページング条件を満たす。 */
           historyReturn: 50,
+          /** 履歴の行ごとの差し替え (id → 上書きする項目)。 */
+          historyOverrides: {},
           /** window.confirm の答え。headless ではダイアログが出せないので固定する。 */
           confirmAnswer: true,
           /** この VK を一覧から選ぶと「他用途と重複」で無効化される (模擬)。 */

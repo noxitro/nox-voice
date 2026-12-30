@@ -151,40 +151,43 @@ impl GroqStt {
         }
     }
 
-    fn send_once(&self, request: &TranscribeRequest<'_>) -> Result<String, SttError> {
-        let part = reqwest::blocking::multipart::Part::bytes(request.wav.to_vec())
-            .file_name("audio.wav")
-            .mime_str("audio/wav")
-            .map_err(|e| SttError::Decode(format!("multipart を組み立てられません: {e}")))?;
+    /// 転写と、Groq の残り枠 (ログ用。[`quota_note`]) を返す。
+    fn send_once(&self, request: &TranscribeRequest<'_>) -> Result<(String, String), SttError> {
+        // multipart は使い回せないので、送るたびに組み立てる。
+        let response = send_reconnecting(|| {
+            let part = reqwest::blocking::multipart::Part::bytes(request.wav.to_vec())
+                .file_name("audio.wav")
+                .mime_str("audio/wav")?;
 
-        let mut form = reqwest::blocking::multipart::Form::new()
-            .text("model", self.model.clone())
-            // verbose_json はセグメント情報まで返って重いので、
-            // M2 の用途 (本文だけ) には json で十分。
-            .text("response_format", "json")
-            .part("file", part);
-        if !request.language.trim().is_empty() {
-            form = form.text("language", request.language.trim().to_string());
-        }
-        // 固有名詞や文脈を先に見せて、誤変換自体を減らす。
-        if let Some(prompt) = request.prompt.map(str::trim).filter(|p| !p.is_empty()) {
-            form = form.text("prompt", prompt.to_string());
-        }
+            let mut form = reqwest::blocking::multipart::Form::new()
+                .text("model", self.model.clone())
+                // verbose_json はセグメント情報まで返って重いので、
+                // M2 の用途 (本文だけ) には json で十分。
+                .text("response_format", "json")
+                .part("file", part);
+            if !request.language.trim().is_empty() {
+                form = form.text("language", request.language.trim().to_string());
+            }
+            // 固有名詞や文脈を先に見せて、誤変換自体を減らす。
+            if let Some(prompt) = request.prompt.map(str::trim).filter(|p| !p.is_empty()) {
+                form = form.text("prompt", prompt.to_string());
+            }
 
-        let response = self
-            .client
-            .post(&self.endpoint)
-            // キーはヘッダのみ。URL・ログには絶対に出さない。
-            .bearer_auth(self.api_key.expose())
-            .multipart(form)
-            .send()
-            .map_err(classify_transport_error)?;
+            self.client
+                .post(&self.endpoint)
+                // キーはヘッダのみ。URL・ログには絶対に出さない。
+                .bearer_auth(self.api_key.expose())
+                .multipart(form)
+                .send()
+        })
+        .map_err(classify_transport_error)?;
 
         let status = response.status();
+        let quota = quota_note(response.headers());
         let body = response.text().unwrap_or_default();
 
         if status.is_success() {
-            return parse_transcription(&body);
+            return parse_transcription(&body).map(|text| (text, quota));
         }
         Err(classify_status(status.as_u16(), &body))
     }
@@ -201,9 +204,9 @@ impl SpeechToText for GroqStt {
         loop {
             attempt += 1;
             match self.send_once(request) {
-                Ok(text) => {
+                Ok((text, quota)) => {
                     log::info!(
-                        "STT 完了: {} 文字 / {} ms / 試行 {attempt} 回",
+                        "STT 完了: {} 文字 / {} ms / 試行 {attempt} 回{quota}",
                         text.chars().count(),
                         started.elapsed().as_millis()
                     );
@@ -243,12 +246,109 @@ fn classify_status(status: u16, body: &str) -> SttError {
 /// メッセージに URL が入りうるが、本アプリは URL にキーを載せないので
 /// そのまま出しても漏れない (Gemini をクエリキー方式にしない理由でもある)。
 fn classify_transport_error(error: reqwest::Error) -> SttError {
+    let detail = error_chain(&error);
     if error.is_timeout() {
+        // `Timeout` は理由を持たないので、接続で止まったのか応答待ちで
+        // 止まったのかはここでしか残せない。
+        log::warn!("STT の通信が時間切れになりました: {detail}");
         SttError::Timeout
     } else {
         // 接続不可・切断・TLS 失敗などはまとめてネットワーク扱い。
         // 個別に分ける利点が (再試行方針が同じなので) 無い。
-        SttError::Network(error.to_string())
+        SttError::Network(detail)
+    }
+}
+
+/// 接続の段階で落ちたとき、待たずに繋ぎ直す回数。
+const RECONNECTS: u32 = 2;
+/// これより時間のかかった失敗では繋ぎ直さない (同じだけ待たせることになる)。
+const QUICK_FAILURE: Duration = Duration::from_secs(1);
+
+/// 要求を送る。**接続の段階ですぐに落ちたときだけ**、待たずに繋ぎ直す。
+///
+/// 広告ブロックやセキュリティのソフトが PC の中で通信に割り込んでいると、
+/// 新しい接続の一部に、サーバの代わりに TLS ではない返事を返すことがある。
+/// 2026-12-31 の開発機の実測では、握手 1,180 回のうち 50 回 (4%) がそうで、
+/// 返事は 1 ミリ秒以内に来た。相手のサーバは健全なので、すぐ繋ぎ直せば通る。
+/// 混雑のための再試行 ([`RETRY_BACKOFF`]) を待つ理由も、控えへ回す理由も無い。
+///
+/// 接続の段階なら要求はまだ 1 バイトも届いていないので、二重に処理される
+/// 心配は無い。**送った後の失敗はここでは繰り返さない。**
+///
+/// `send` は呼ぶたびに要求を組み立てて送ること。
+pub(crate) fn send_reconnecting(
+    send: impl FnMut() -> reqwest::Result<reqwest::blocking::Response>,
+) -> reqwest::Result<reqwest::blocking::Response> {
+    reconnect_if_quick(QUICK_FAILURE, send)
+}
+
+/// [`send_reconnecting`] の本体。「すぐに」の境目を引数にして、テストが
+/// 実行環境の速さに左右されないようにする。
+fn reconnect_if_quick(
+    quick: Duration,
+    mut send: impl FnMut() -> reqwest::Result<reqwest::blocking::Response>,
+) -> reqwest::Result<reqwest::blocking::Response> {
+    let mut reconnects = 0;
+    loop {
+        let started = Instant::now();
+        match send() {
+            Err(e)
+                if reconnects < RECONNECTS
+                    && e.is_connect()
+                    && started.elapsed() < quick =>
+            {
+                reconnects += 1;
+                log::warn!(
+                    "接続できなかったため、すぐに繋ぎ直します ({reconnects} 回目): {}",
+                    error_chain(&e)
+                );
+            }
+            other => return other,
+        }
+    }
+}
+
+/// 通信エラーを、原因の連鎖ごと 1 行にする。
+///
+/// reqwest の `Display` は「error sending request for url (…)」までしか
+/// 言わない。名前解決・接続・TLS のどこで落ちたかは `source()` の側にしか
+/// 無く、これを捨てると「接続できませんでした」の原因を後から追えない
+/// (2026-12 の履歴に 9 件あり、実際に追えなかった)。
+pub(crate) fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let line = cause.to_string();
+        // 内側の文をそのまま含む層がある。同じことを 2 度書かない。
+        if !text.contains(&line) {
+            text.push_str(": ");
+            text.push_str(&line);
+        }
+        source = cause.source();
+    }
+    text
+}
+
+/// Groq が応答ヘッダで教える残り枠を、ログの行末に足せる形にする。無ければ空。
+///
+/// 枠はモデルごとに別で、契約で変わる。実際の値はここでしか分からない
+/// (要求数は 1 日あたり、トークン数は 1 分あたり —
+/// <https://console.groq.com/docs/rate-limits>)。
+pub(crate) fn quota_note(headers: &reqwest::header::HeaderMap) -> String {
+    let get = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let mut parts = Vec::new();
+    for (label, kind) in [("1日の要求", "requests"), ("1分のトークン", "tokens")] {
+        if let (Some(remaining), Some(limit)) = (
+            get(&format!("x-ratelimit-remaining-{kind}")),
+            get(&format!("x-ratelimit-limit-{kind}")),
+        ) {
+            parts.push(format!("{label} {remaining}/{limit}"));
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" / 残り枠: {}", parts.join("、"))
     }
 }
 
@@ -397,6 +497,10 @@ pub fn japanese_sample_wav() -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::http_test_server::{CannedResponse, TestServer};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     fn client() -> reqwest::blocking::Client {
         reqwest::blocking::Client::builder()
@@ -542,6 +646,126 @@ mod tests {
         let truncated = truncate_body(&long);
         assert_eq!(truncated.chars().count(), MAX_ERROR_BODY + 1); // + 省略記号
         assert!(truncated.ends_with('…'));
+    }
+
+    // --- ログに残す中身 ---
+
+    #[test]
+    fn the_error_chain_reaches_the_root_cause() {
+        #[derive(Debug)]
+        struct Layer(&'static str, Option<Box<Layer>>);
+        impl fmt::Display for Layer {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for Layer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.1.as_deref().map(|l| l as _)
+            }
+        }
+        let error = Layer(
+            "送信に失敗",
+            Some(Box::new(Layer("接続に失敗", Some(Box::new(Layer("名前解決に失敗", None)))))),
+        );
+        assert_eq!(error_chain(&error), "送信に失敗: 接続に失敗: 名前解決に失敗");
+        // 内側の文をそのまま含む層では、同じことを繰り返さない。
+        let wrapped = Layer("送信に失敗 (接続に失敗)", Some(Box::new(Layer("接続に失敗", None))));
+        assert_eq!(error_chain(&wrapped), "送信に失敗 (接続に失敗)");
+    }
+
+    /// 本物の reqwest でも、URL の先の「なぜ」まで出ること。
+    #[test]
+    fn a_refused_connection_says_more_than_the_url() {
+        let error = client().get("http://127.0.0.1:1/").send().expect_err("繋がらない");
+        let bare = error.to_string();
+        let chain = error_chain(&error);
+        assert!(chain.starts_with(&bare) && chain.len() > bare.len(), "{chain}");
+    }
+
+    // --- 繋ぎ直し ---
+
+    /// 受け付けた接続の数を数えながら、最初の中身を読んで `reply` を返す。
+    fn counting_server(reply: &'static [u8]) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("ポートを確保できる");
+        let addr = listener.local_addr().expect("アドレス");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                counter.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.read(&mut [0u8; 4096]);
+                let _ = stream.write_all(reply);
+            }
+        });
+        (addr, accepted)
+    }
+
+    /// 割り込むソフトが TLS の握手に返してくるもの (実測した形)。
+    const NOT_TLS: &[u8] = b"HTTP/1.1 400 Bad request\r\nConnection: close\r\n\r\n";
+
+    /// どんなに遅い環境でも「すぐ落ちた」ことにする境目。
+    const ALWAYS_QUICK: Duration = Duration::from_secs(600);
+
+    /// 握手に平文が返っても、繋ぎ直して通す。
+    #[test]
+    fn a_broken_handshake_is_reconnected() {
+        let (broken, accepted) = counting_server(NOT_TLS);
+        let good = TestServer::start(vec![CannedResponse::ok("{}")]);
+        let client = client();
+        let mut calls = 0;
+        let response = reconnect_if_quick(ALWAYS_QUICK, || {
+            calls += 1;
+            let url = match calls {
+                1 => format!("https://{broken}/"),
+                _ => good.url(),
+            };
+            client.get(url).send()
+        })
+        .expect("2 回目で通る");
+        assert!(response.status().is_success());
+        assert_eq!((calls, accepted.load(Ordering::SeqCst)), (2, 1));
+    }
+
+    /// 繋がらないままなら諦める。時間のかかった失敗は、1 回でも繰り返さない。
+    #[test]
+    fn a_connection_that_never_works_is_given_up() {
+        for (quick, tries) in [(ALWAYS_QUICK, RECONNECTS as usize + 1), (Duration::ZERO, 1)] {
+            let (broken, accepted) = counting_server(NOT_TLS);
+            let client = client();
+            let error =
+                reconnect_if_quick(quick, || client.get(format!("https://{broken}/")).send())
+                    .expect_err("最後まで通らない");
+            assert!(error.is_connect(), "{}", error_chain(&error));
+            assert_eq!(accepted.load(Ordering::SeqCst), tries, "{quick:?}");
+        }
+    }
+
+    /// 要求が届いた後の切断は、処理されたかもしれないので繰り返さない。
+    #[test]
+    fn a_request_that_was_delivered_is_never_repeated() {
+        let (addr, accepted) = counting_server(b"");
+        let client = client();
+        let send = || client.post(format!("http://{addr}/")).body("x").send();
+        let error = reconnect_if_quick(ALWAYS_QUICK, send).expect_err("応答なしで切れる");
+        assert!(!error.is_connect(), "{}", error_chain(&error));
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_quota_note_lists_what_the_headers_say() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(quota_note(&headers), "", "ヘッダが無ければ何も足さない");
+        headers.insert("x-ratelimit-limit-requests", "100".parse().expect("値"));
+        headers.insert("x-ratelimit-remaining-requests", "87".parse().expect("値"));
+        assert_eq!(quota_note(&headers), " / 残り枠: 1日の要求 87/100");
+        headers.insert("x-ratelimit-limit-tokens", "8000".parse().expect("値"));
+        headers.insert("x-ratelimit-remaining-tokens", "6500".parse().expect("値"));
+        assert_eq!(
+            quota_note(&headers),
+            " / 残り枠: 1日の要求 87/100、1分のトークン 6500/8000"
+        );
     }
 
     // --- HTTP 経路 (ローカルのテストサーバ) ---

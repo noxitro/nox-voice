@@ -42,6 +42,7 @@ mod learn;
 mod local_stt;
 mod overlay;
 mod pipeline;
+mod race;
 mod screen;
 mod session;
 mod sound;
@@ -49,6 +50,7 @@ mod stt;
 mod style;
 mod tray;
 mod updater;
+mod warmup;
 
 #[cfg(test)]
 mod http_test_server;
@@ -58,7 +60,7 @@ mod http_test_server;
 mod uia_spike;
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -193,6 +195,10 @@ pub struct ResultPayload {
     /// 実際に採用されたテキスト。
     pub text: String,
     pub outcome: FormatOutcome,
+    /// 採用した整形の提供元。生転写を採用したときは `None`。
+    pub format_provider: Option<config::FormatProvider>,
+    /// 主を採らなかった理由の種類 (落ちた / 遅かった)。
+    pub format_skip_kind: Option<race::SkipKind>,
     /// R2 の劣化モードで動いたか。
     pub degraded: bool,
     pub stt_ms: u64,
@@ -1820,6 +1826,12 @@ fn start_recording(app: &AppHandle, mode: HotkeyMode) -> Result<(), String> {
     *slot = Some(recorder);
     drop(slot);
 
+    // 話している間に、送り先への接続を済ませておく ([`warmup`])。
+    // 裏のスレッドで走り、録音は待たない。中身は何も送らない。
+    if let Some(http) = state.http.clone() {
+        warmup::start(http, cfg.clone(), mode == HotkeyMode::ScreenAsk);
+    }
+
     // 画面コンテキストは録音開始の瞬間の画面を見る必要がある。
     // 取得は短命スレッド + 打ち切りつきなので、録音を待たせるのは最大 300ms。
     // 無効なら即座に空が返る。
@@ -2392,8 +2404,8 @@ fn finalize_one(job: FinalizeJob) -> Result<FinalizedRecording, String> {
 /// - Groq: [`config::Config::format_fallback_enabled`] が有効で、キー
 ///   ([`config::Config::groq_key`]、STT と同じ経路) があるとき
 /// - OpenRouter: キー ([`config::Config::openrouter_key`]) があるとき。
-///   専用のトグルは無い (設計 §6「空なら参加しない」)。Groq の控えを
-///   オフにしても、キーがあれば Gemini → OpenRouter になる
+///   専用のトグルは無い (空なら参加しない)。Groq の控えを
+///   オフにしても、キーがあれば Gemini と OpenRouter の 2 社になる
 fn build_fallback_formatters(
     cfg: &config::Config,
     client: &reqwest::blocking::Client,
@@ -2431,12 +2443,103 @@ fn build_fallback_formatters(
     rungs
 }
 
-/// [`build_fallback_formatters`] の結果を [`pipeline::run`] に渡す形にする。
-fn fallback_rungs(formatters: &[OpenAiCompatFormatter]) -> Vec<pipeline::FallbackRung<'_>> {
-    formatters
-        .iter()
-        .map(|f| (f.provider(), f as &dyn format::TextFormatter))
-        .collect()
+/// 1 回の録音で使う整形器の組。
+enum Formatters {
+    /// 整形しない。
+    Off,
+    /// 主が落ちてから控えを順に呼ぶ。
+    Sequential {
+        primary: GeminiFormatter,
+        fallbacks: Vec<OpenAiCompatFormatter>,
+    },
+    /// 主と控えへ同時に投げる。先頭が主。
+    Parallel(Vec<race::Contender>),
+}
+
+impl Formatters {
+    /// 新規録音の組。貼り付けを待たせているので、速さを優先する。
+    ///
+    /// 整形が有効なら、Gemini のキーが無くても主を作る。そうすることで
+    /// 「キー未設定」が Disabled ではなく理由つきで UI に出る
+    /// (キーが無い主は通信せずに即座に落ちるので、待ち時間は増えない)。
+    fn for_recording(cfg: &config::Config, client: &reqwest::blocking::Client) -> Self {
+        if !cfg.formatting_enabled {
+            return Self::Off;
+        }
+        let primary = gemini_formatter(cfg, client);
+        let fallbacks = build_fallback_formatters(cfg, client);
+        // 控えが無ければ、同時に投げる相手がいない。落ちたら生転写しか
+        // 残らないので、主だけを長く待って 1 回粘る。
+        if fallbacks.is_empty() {
+            return Self::Sequential { primary, fallbacks };
+        }
+        match cfg.format_strategy {
+            // 短く見切り、試し直しもしない (実測の根拠は
+            // `FORMAT_TIMEOUT_WITH_FALLBACK` の doc)。切られた分は控えが
+            // 整形するので、失われるのは整形ではなく担当だけ。
+            config::FormatStrategy::Sequential => Self::Sequential {
+                primary: primary
+                    .with_timeout(format::FORMAT_TIMEOUT_WITH_FALLBACK)
+                    .with_retry(false),
+                fallbacks,
+            },
+            // 見切りは競走の側が決める。各社は絶対期限まで走らせるだけ。
+            config::FormatStrategy::Parallel => {
+                let horizon = race::TIMING.horizon;
+                let mut contenders = vec![race::Contender {
+                    provider: config::FormatProvider::Gemini,
+                    formatter: Arc::new(primary.with_timeout(horizon).with_retry(false)),
+                }];
+                contenders.extend(fallbacks.into_iter().map(|f| race::Contender {
+                    provider: f.provider(),
+                    formatter: Arc::new(f.with_timeout(horizon).with_deadline(horizon)),
+                }));
+                Self::Parallel(contenders)
+            }
+        }
+    }
+
+    /// 再転写の組。**いつも直列**で、主を長く待つ。
+    ///
+    /// 貼り付け先で待っている人がいないので、速さより主の結果を優先する。
+    /// 控えは新規録音と同じヘルパで組む ([`build_fallback_formatters`])。
+    fn for_retranscription(cfg: &config::Config, client: &reqwest::blocking::Client) -> Self {
+        if !cfg.formatting_enabled {
+            return Self::Off;
+        }
+        Self::Sequential {
+            primary: gemini_formatter(cfg, client),
+            fallbacks: build_fallback_formatters(cfg, client),
+        }
+    }
+
+    /// [`pipeline::run`] に渡す形にする。
+    fn as_formatting(&self) -> pipeline::Formatting<'_> {
+        match self {
+            Self::Off => pipeline::Formatting::Off,
+            Self::Sequential { primary, fallbacks } => pipeline::Formatting::Sequential {
+                primary,
+                fallbacks: fallbacks
+                    .iter()
+                    .map(|f| (f.provider(), f as &dyn format::TextFormatter))
+                    .collect(),
+            },
+            Self::Parallel(contenders) => pipeline::Formatting::Parallel(contenders),
+        }
+    }
+}
+
+/// 主 (Gemini) の整形器。見切りは**控えが無いとき**の長さ
+/// ([`format::FORMAT_TIMEOUT`]、試し直し 1 回) で、短くするのは呼び出し側。
+fn gemini_formatter(cfg: &config::Config, client: &reqwest::blocking::Client) -> GeminiFormatter {
+    GeminiFormatter::new(
+        client.clone(),
+        cfg.gemini_url(),
+        cfg.gemini_key().secret.unwrap_or_default(),
+    )
+    // 共用クライアントの 60 秒より短く見切る。整形は待たせた分だけ
+    // 体感を損ねる上、落ちても R2 で生転写に落ちるだけなので。
+    .with_timeout(format::FORMAT_TIMEOUT)
 }
 
 /// 設定画面の「試す」の結果。
@@ -2541,7 +2644,8 @@ fn run_format_model_test(
         rules: rules.as_deref().filter(|r| !r.is_empty()),
         ..format::FormatRequest::default()
     };
-    let (label, result, elapsed) = match provider {
+    let label = provider.name();
+    let (result, elapsed) = match provider {
         config::FormatProvider::Gemini => {
             let formatter = GeminiFormatter::new(
                 http.clone(),
@@ -2552,7 +2656,7 @@ fn run_format_model_test(
             .with_retry(false);
             let started = Instant::now();
             let result = format::TextFormatter::format(&formatter, &request);
-            (format::PROVIDER_GEMINI, result, started.elapsed())
+            (result, started.elapsed())
         }
         config::FormatProvider::Groq => {
             let formatter = OpenAiCompatFormatter::groq(
@@ -2564,7 +2668,7 @@ fn run_format_model_test(
             .with_timeout(format_openai_compat::GROQ_FORMAT_TIMEOUT);
             let started = Instant::now();
             let result = format::TextFormatter::format(&formatter, &request);
-            (formatter.provider(), result, started.elapsed())
+            (result, started.elapsed())
         }
         config::FormatProvider::OpenRouter => {
             let formatter = OpenAiCompatFormatter::openrouter(
@@ -2576,7 +2680,7 @@ fn run_format_model_test(
             .with_timeout(format_openai_compat::OPENROUTER_FORMAT_TIMEOUT);
             let started = Instant::now();
             let result = format::TextFormatter::format(&formatter, &request);
-            (formatter.provider(), result, started.elapsed())
+            (result, started.elapsed())
         }
     };
     let elapsed_ms = elapsed.as_millis() as u64;
@@ -2624,35 +2728,7 @@ fn transcribe_and_format(
     let cfg = state.config.snapshot();
     let started = Instant::now();
 
-    // 整形が有効なら、キーが無くても Formatter を作る。
-    // そうすることで「キー未設定」が Disabled ではなく
-    // RawFallback(理由つき) として UI に出る。
-    // 控えを先に決める。主の見切り方が**控えの有無で変わる**ため。
-    let fallbacks = if cfg.formatting_enabled {
-        build_fallback_formatters(&cfg, &http)
-    } else {
-        Vec::new()
-    };
-    let has_fallback = !fallbacks.is_empty();
-    let formatter = cfg.formatting_enabled.then(|| {
-        GeminiFormatter::new(
-            http.clone(),
-            cfg.gemini_url(),
-            cfg.gemini_key().secret.unwrap_or_default(),
-        )
-        // 共用クライアントの 60 秒より短く見切る。整形は待たせた分だけ
-        // 体感を損ねる上、落ちても R2 で生転写に落ちるだけなので。
-        //
-        // **控えがあるなら短く見切り、試し直しもしない** (実測の根拠は
-        // `FORMAT_TIMEOUT_WITH_FALLBACK` の doc)。切られた分は控えが
-        // 0.5 秒で整形するので、失われるのは整形ではなく担当だけ。
-        .with_timeout(if has_fallback {
-            format::FORMAT_TIMEOUT_WITH_FALLBACK
-        } else {
-            format::FORMAT_TIMEOUT
-        })
-        .with_retry(!has_fallback)
-    });
+    let formatters = Formatters::for_recording(&cfg, &http);
 
     // 挿入先に合う文体を選ぶ。
     let profile = style::match_profile(
@@ -2692,10 +2768,8 @@ fn transcribe_and_format(
         // 共通ルール (設定画面で編集できる部分)。再転写と同じ accessor を通す。
         rules: cfg.format_rules_for_prompt(),
     };
-    let formatter_ref = formatter.as_ref().map(|f| f as &dyn format::TextFormatter);
-    let fallback_refs = fallback_rungs(&fallbacks);
 
-    let outcome = run_stt_pipeline(app, &cfg, &input, formatter_ref, &fallback_refs);
+    let outcome = run_stt_pipeline(app, &cfg, &input, &formatters.as_formatting());
 
     match outcome {
         Ok(result) => {
@@ -2704,6 +2778,8 @@ fn transcribe_and_format(
                 raw_text: result.raw_text,
                 text: result.text,
                 outcome: result.outcome,
+                format_provider: result.provider,
+                format_skip_kind: result.skip_kind,
                 stt_ms: result.stt_ms,
                 format_ms: result.format_ms,
                 total_ms: started.elapsed().as_millis() as u64,
@@ -2880,7 +2956,7 @@ fn answer_screen_question(
     // いないので、まるまる体感待ち時間になる。STT を先に回せば、その
     // 1 秒前後の裏で走査が進み、たいていは待ち時間ゼロで回収できる。
     //
-    // formatter に None を渡すので整形は走らない ([`pipeline::run`])。
+    // 整形はしない ([`pipeline::Formatting::Off`])。
     // 辞書だけは渡す — 固有名詞を取り違えると質問そのものが変わる。
     let entries = cfg.dictionary_entries();
     let input = pipeline::PipelineInput {
@@ -2893,9 +2969,8 @@ fn answer_screen_question(
         // 整形しない経路なので共通ルールも渡さない (画面質問には効かない)。
         rules: None,
     };
-    // 整形器を渡さないので控えも要らない (画面質問モードでは、発話は
-    // 整形せず「質問」として asker へ渡す)。
-    let transcript = match run_stt_pipeline(app, &cfg, &input, None, &[]) {
+    // 発話は整形せず「質問」として asker へ渡す。
+    let transcript = match run_stt_pipeline(app, &cfg, &input, &pipeline::Formatting::Off) {
         Ok(result) => result,
         Err(e) => {
             let msg = format!("質問を聞き取れませんでした: {e}");
@@ -3029,6 +3104,9 @@ fn answer_screen_question(
         raw_text: question,
         text: answer,
         outcome: FormatOutcome::Formatted,
+        // 整形の段を通っていない (答えは Gemini が直接書く)。
+        format_provider: None,
+        format_skip_kind: None,
         degraded: false,
         stt_ms: transcript.stt_ms,
         format_ms: ask_ms,
@@ -3180,15 +3258,14 @@ fn run_stt_pipeline(
     app: &AppHandle,
     cfg: &config::Config,
     input: &pipeline::PipelineInput<'_>,
-    formatter: Option<&dyn format::TextFormatter>,
-    fallbacks: &[pipeline::FallbackRung<'_>],
+    formatting: &pipeline::Formatting<'_>,
 ) -> Result<pipeline::PipelineResult, stt::SttError> {
     let plan = local_stt::EnginePlan::from_mode(cfg.local_stt_mode);
 
     if !plan.use_cloud {
         // ローカルのみ: クラウドのクライアントを**作りもしない**。
         log::info!("ローカルのみモードのため、音声はクラウドへ送りません");
-        return run_with_local_stt(app, input, formatter, fallbacks, None);
+        return run_with_local_stt(app, input, formatting, None);
     }
 
     let Some(http) = app.state::<AppState>().http.clone() else {
@@ -3204,7 +3281,7 @@ fn run_stt_pipeline(
         cfg.groq_key().secret.unwrap_or_default(),
     );
 
-    match pipeline::run(input, &stt_client, formatter, fallbacks) {
+    match pipeline::run(input, &stt_client, formatting) {
         Err(e) if plan.use_local && local_stt::should_fall_back(&e) => {
             log::warn!("Groq が使えないためローカル認識へ切り替えます: {e}");
             notify(
@@ -3212,7 +3289,7 @@ fn run_stt_pipeline(
                 Notice::Informational,
                 "クラウド認識が使えないため、ローカルで認識します (時間がかかります)",
             );
-            run_with_local_stt(app, input, formatter, fallbacks, Some(&e))
+            run_with_local_stt(app, input, formatting, Some(&e))
         }
         other => other,
     }
@@ -3227,8 +3304,7 @@ fn run_stt_pipeline(
 fn run_with_local_stt(
     app: &AppHandle,
     input: &pipeline::PipelineInput<'_>,
-    formatter: Option<&dyn format::TextFormatter>,
-    fallbacks: &[pipeline::FallbackRung<'_>],
+    formatting: &pipeline::Formatting<'_>,
     cloud_error: Option<&stt::SttError>,
 ) -> Result<pipeline::PipelineResult, stt::SttError> {
     let models_dir = app.state::<AppState>().models_dir.clone();
@@ -3245,7 +3321,7 @@ fn run_with_local_stt(
     }
 
     let local = LocalStt { models_dir };
-    pipeline::run(input, &local, formatter, fallbacks)
+    pipeline::run(input, &local, formatting)
 }
 
 /// [`local_stt`] を [`stt::SpeechToText`] として使うためのラッパ。
@@ -3281,8 +3357,9 @@ fn record_history(
 
     let (outcome, reason) = match &payload.outcome {
         FormatOutcome::Formatted => (history::OUTCOME_FORMATTED, None),
-        // 主の失敗理由を残す。整形はできているので UI は静かだが、
-        // 「どの日に主が落ちていたか」を後から数えられるようにする。
+        // 主を採らなかった理由を残す。整形はできているので UI は静かだが、
+        // 「どの日に主が落ちていたか」を後から数えられるようにする
+        // (遅かっただけの回は `format_skip_kind` で除ける)。
         FormatOutcome::FormattedByFallback { reason } => {
             (history::OUTCOME_FALLBACK_FORMATTED, Some(reason.clone()))
         }
@@ -3309,6 +3386,8 @@ fn record_history(
         format_ms: Some(payload.format_ms),
         wav_path: None,
         style_profile: payload.style_profile.clone(),
+        format_provider: payload.format_provider.map(|p| p.id().to_string()),
+        format_skip_kind: payload.format_skip_kind.map(|k| k.id().to_string()),
     };
 
     match app.state::<AppState>().history.insert(&draft) {
@@ -3367,6 +3446,8 @@ fn record_untranscribed(
         wav_path: Some(path_str.to_string()),
         // 整形まで届いていないので「当たらなかった」ではなく未記録。
         style_profile: None,
+        format_provider: None,
+        format_skip_kind: None,
     };
 
     match app.state::<AppState>().history.insert_untranscribed(&draft) {
@@ -3801,6 +3882,8 @@ fn import_failed_recordings(
             format_ms: None,
             wav_path: Some(path_str.to_string()),
             style_profile: None,
+            format_provider: None,
+            format_skip_kind: None,
         };
 
         match history.insert_untranscribed(&draft) {
@@ -3839,23 +3922,10 @@ fn retranscribe(app: &AppHandle, id: i64) {
     let cfg = state.config.snapshot();
     // 整形はクラウドのみ。ローカルのみモードでも整形は使う
     // (テキストの送信は R1 で受容済み。**音声**を出さないことが要点)。
-    let (formatter, fallbacks) = match (cfg.formatting_enabled, state.http.clone()) {
-        (true, Some(http)) => (
-            Some(
-                GeminiFormatter::new(
-                    http.clone(),
-                    cfg.gemini_url(),
-                    cfg.gemini_key().secret.unwrap_or_default(),
-                )
-                .with_timeout(format::FORMAT_TIMEOUT),
-            ),
-            // 新規録音と同じヘルパで組む。ここを別に書くと、
-            // 再転写でだけ控えが効かない差が黙って生まれる。
-            build_fallback_formatters(&cfg, &http),
-        ),
-        _ => (None, Vec::new()),
+    let formatters = match state.http.as_ref() {
+        Some(http) => Formatters::for_retranscription(&cfg, http),
+        None => Formatters::Off,
     };
-    let fallback_refs = fallback_rungs(&fallbacks);
 
     // 再転写では画面コンテキストを使わない。録音時の画面はもう無く、
     // 今の画面を混ぜると当時と違う文脈で整形してしまう。
@@ -3865,13 +3935,7 @@ fn retranscribe(app: &AppHandle, id: i64) {
     // 新規録音と同じ共通ルール。ここを落とすと再転写でだけ既定の指示に戻る。
     input.rules = cfg.format_rules_for_prompt();
     // 新規録音と同じ経路。ここを別実装にすると設定の見落としが起きる。
-    match run_stt_pipeline(
-        app,
-        &cfg,
-        &input,
-        formatter.as_ref().map(|f| f as &dyn format::TextFormatter),
-        &fallback_refs,
-    ) {
+    match run_stt_pipeline(app, &cfg, &input, &formatters.as_formatting()) {
         Ok(result) => {
             let (outcome, reason) = match &result.outcome {
                 FormatOutcome::Formatted => (history::OUTCOME_FORMATTED, None),
@@ -3897,6 +3961,8 @@ fn retranscribe(app: &AppHandle, id: i64) {
                     outcome_reason: reason.as_deref(),
                     stt_ms: result.stt_ms,
                     format_ms: result.format_ms,
+                    format_provider: result.provider.map(config::FormatProvider::id),
+                    format_skip_kind: result.skip_kind.map(race::SkipKind::id),
                 },
             ) {
                 Ok(0) => {
@@ -4233,6 +4299,7 @@ mod tests {
     mod format_model_test {
         use super::*;
         use crate::http_test_server::{CannedResponse, TestServer};
+        use config::FormatProvider::{Gemini, Groq, OpenRouter};
 
         fn client() -> reqwest::blocking::Client {
             reqwest::blocking::Client::builder()
@@ -4407,7 +4474,7 @@ mod tests {
         #[test]
         fn fallbacks_are_groq_then_openrouter_and_openrouter_needs_only_a_key() {
             let http = client();
-            let names = |c: &config::Config| -> Vec<&'static str> {
+            let names = |c: &config::Config| -> Vec<config::FormatProvider> {
                 build_fallback_formatters(c, &http)
                     .iter()
                     .map(OpenAiCompatFormatter::provider)
@@ -4418,13 +4485,13 @@ mod tests {
                 openrouter_api_key: config::Secret::new("sk-or-x"),
                 ..config::Config::default()
             };
-            assert_eq!(names(&base), vec!["Groq", "OpenRouter"]);
+            assert_eq!(names(&base), vec![Groq, OpenRouter]);
             // Groq の控えをオフにしても、OpenRouter はキーだけで参加する。
             let groq_off = config::Config {
                 format_fallback_enabled: false,
                 ..base.clone()
             };
-            assert_eq!(names(&groq_off), vec!["OpenRouter"]);
+            assert_eq!(names(&groq_off), vec![OpenRouter]);
             // キーが無ければ参加しない (開発機に NOX_ の環境変数があれば解決されるので飛ばす)。
             if std::env::var("NOX_OPENROUTER_API_KEY").is_err() {
                 let none = config::Config {
@@ -4433,11 +4500,141 @@ mod tests {
                 };
                 assert!(names(&none).is_empty());
             }
-            let refs = fallback_rungs(&build_fallback_formatters(&base, &http))
-                .iter()
-                .map(|(name, _)| *name)
-                .collect::<Vec<_>>();
-            assert_eq!(refs, vec!["Groq", "OpenRouter"]);
+        }
+
+        /// 設定の組み合わせごとに、だれを、どう呼ぶか。
+        #[test]
+        fn the_strategy_decides_who_is_called_and_how() {
+            /// 「やり方: 提供元の並び」にする (整形器の中身は見ない)。
+            fn shape(formatters: &Formatters) -> (&'static str, Vec<config::FormatProvider>) {
+                match formatters.as_formatting() {
+                    pipeline::Formatting::Off => ("off", vec![]),
+                    pipeline::Formatting::Sequential { fallbacks, .. } => {
+                        let mut all = vec![Gemini];
+                        all.extend(fallbacks.iter().map(|(provider, _)| *provider));
+                        ("sequential", all)
+                    }
+                    pipeline::Formatting::Parallel(contenders) => {
+                        ("parallel", contenders.iter().map(|c| c.provider).collect())
+                    }
+                }
+            }
+            let http = client();
+            let base = config::Config {
+                groq_api_key: config::Secret::new("gsk_x"),
+                openrouter_api_key: config::Secret::new("sk-or-x"),
+                ..config::Config::default()
+            };
+            let all = vec![Gemini, Groq, OpenRouter];
+            let recording = |c: &config::Config| shape(&Formatters::for_recording(c, &http));
+            let again = |c: &config::Config| shape(&Formatters::for_retranscription(c, &http));
+
+            // 既定は同時。再転写は待っている人がいないので、いつも直列。
+            assert_eq!(recording(&base), ("parallel", all.clone()));
+            assert_eq!(again(&base), ("sequential", all.clone()));
+
+            let sequential = config::Config {
+                format_strategy: config::FormatStrategy::Sequential,
+                ..base.clone()
+            };
+            assert_eq!(recording(&sequential), ("sequential", all));
+
+            let off = config::Config {
+                formatting_enabled: false,
+                ..base.clone()
+            };
+            assert_eq!(recording(&off), ("off", vec![]));
+            assert_eq!(again(&off), ("off", vec![]));
+
+            // 控えが 1 つも無ければ、同時を選んでいても主だけを粘って待つ。
+            // (開発機に NOX_ の環境変数があれば解決されるので飛ばす)
+            if std::env::var("NOX_OPENROUTER_API_KEY").is_err() {
+                let alone = config::Config {
+                    format_fallback_enabled: false,
+                    openrouter_api_key: config::Secret::default(),
+                    ..base
+                };
+                assert_eq!(recording(&alone), ("sequential", vec![Gemini]));
+            }
+        }
+
+        struct FixedTranscript;
+
+        impl stt::SpeechToText for FixedTranscript {
+            fn transcribe(
+                &self,
+                _request: &stt::TranscribeRequest<'_>,
+            ) -> Result<stt::Transcript, stt::SttError> {
+                Ok(stt::Transcript {
+                    text: "生転写".to_string(),
+                })
+            }
+        }
+
+        /// 設定から組んだ整形器を、本物の HTTP で競走させる。
+        /// 返すのは結果と、Gemini・Groq が受けた要求の数。
+        fn race_over_http(
+            gemini: Vec<CannedResponse>,
+            groq: Vec<CannedResponse>,
+        ) -> (pipeline::PipelineResult, std::time::Duration, [usize; 2]) {
+            // 1 つのサーバは順番に応答するので、社ごとに分ける。
+            let (gemini, groq) = (TestServer::start(gemini), TestServer::start(groq));
+            let config = config::Config {
+                gemini_endpoint: gemini.url(),
+                groq_chat_endpoint: groq.url(),
+                // 開発機に NOX_OPENROUTER_API_KEY があると 3 社目が参加する。
+                // そのときも外へは出さない (誰も聞いていないポート)。
+                openrouter_chat_endpoint: "http://127.0.0.1:1".to_string(),
+                gemini_api_key: config::Secret::new("g_x"),
+                groq_api_key: config::Secret::new("gsk_x"),
+                ..config::Config::default()
+            };
+            let http = client();
+            let formatters = Formatters::for_recording(&config, &http);
+            let started = Instant::now();
+            let result = pipeline::run(
+                &pipeline::PipelineInput::new(b"wav", "ja"),
+                &FixedTranscript,
+                &formatters.as_formatting(),
+            )
+            .expect("STT は成功している");
+            let took = started.elapsed();
+            (result, took, [gemini.request_count(), groq.request_count()])
+        }
+
+        /// 主が落ちたら、控えの結果で即座に返る (主を試し直さない)。
+        #[test]
+        fn over_http_a_failed_primary_costs_nothing_extra() {
+            let (result, took, requests) = race_over_http(
+                vec![
+                    CannedResponse::status(503, "overloaded"),
+                    CannedResponse::ok(gemini_ok("呼ばれないはず")),
+                ],
+                vec![CannedResponse::ok(groq_ok("控えの整形"))],
+            );
+            assert_eq!(result.text, "控えの整形");
+            assert_eq!(result.provider, Some(Groq));
+            assert_eq!(result.skip_kind, Some(race::SkipKind::Failed));
+            assert!(took < race::TIMING.preferred_wait, "{took:?}");
+            assert_eq!(requests, [1, 1]);
+        }
+
+        /// 主が黙り込んだら、待ち期限ちょうどで控えの結果に切り替わる。
+        #[test]
+        fn over_http_a_silent_primary_is_cut_at_the_preferred_wait() {
+            let silence = std::time::Duration::from_secs(5);
+            let (result, took, requests) = race_over_http(
+                vec![CannedResponse::slow(silence)],
+                vec![CannedResponse::ok(groq_ok("控えの整形"))],
+            );
+            assert_eq!(result.text, "控えの整形");
+            assert_eq!(result.skip_kind, Some(race::SkipKind::Slow));
+            assert!(
+                took >= race::TIMING.preferred_wait && took < silence,
+                "{took:?}"
+            );
+            // 同時に投げているので、主にも控えにも 1 回ずつ届いている。
+            assert_eq!(requests, [1, 1]);
         }
 
         #[test]
@@ -4994,6 +5191,8 @@ mod tests {
             format_ms: None,
             wav_path: Some(wav.to_string_lossy().to_string()),
             style_profile: None,
+            format_provider: None,
+            format_skip_kind: None,
         };
         assert!(store
             .insert_untranscribed(&draft)
@@ -5105,6 +5304,8 @@ mod tests {
                     outcome_reason: None,
                     stt_ms: 1,
                     format_ms: 1,
+                    format_provider: None,
+                    format_skip_kind: None,
                 },
             )
             .expect("更新できる");
@@ -5156,6 +5357,8 @@ mod tests {
             format_ms: Some(1),
             wav_path: None,
             style_profile: Some(String::new()),
+            format_provider: None,
+            format_skip_kind: None,
         };
 
         // 履歴には書けない。

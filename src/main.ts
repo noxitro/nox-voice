@@ -24,10 +24,16 @@ interface SessionSummary {
   target_title: string;
 }
 
+/**
+ * Rust 側 `race::SkipKind` と対応。主 (Gemini) を採らなかった理由の種類。
+ * 「遅かっただけ」を「落ちた」と書くと、主の障害だと読み違える。
+ */
+type FormatSkipKind = "failed" | "slow";
+
 /** Rust 側 `pipeline::FormatOutcome` と対応 (serde の内部タグ表現)。 */
 type FormatOutcome =
   | { kind: "formatted" }
-  /** 主 (Gemini) が落ちて控え (Groq) が整形した。`reason` は**主の**失敗理由。 */
+  /** 控えが整形した。`reason` は**主 (Gemini) を**採らなかった理由。 */
   | { kind: "fallback_formatted"; reason: string }
   | { kind: "raw_fallback"; reason: string }
   | { kind: "disabled" };
@@ -81,6 +87,10 @@ interface ResultPayload {
    * 型が実体より狭いと、次に触る人が「送られていない」と読み違える。
    */
   style_profile: string | null;
+  /** 整形したモデルの提供元。整形していなければ `null`。 */
+  format_provider: FormatProvider | null;
+  /** 主を採らなかった理由の種類。主を採ったとき・整形していないときは `null`。 */
+  format_skip_kind: FormatSkipKind | null;
 }
 
 /** Rust 側 `history::SessionRow` と対応。 */
@@ -108,6 +118,10 @@ interface SessionRow {
    * 未記録を「未適用」と読ませると、拡充の効果を測り違える。
    */
   style_profile?: string | null;
+  /** 整形したモデルの提供元。`null` は「記録していない」か「整形していない」。 */
+  format_provider?: string | null;
+  /** 主を採らなかった理由の種類 ([`FormatSkipKind`])。 */
+  format_skip_kind?: string | null;
 }
 
 /**
@@ -229,7 +243,9 @@ interface ConfigView {
   typing_speed_chars_per_min: number;
   stt_model: string;
   format_model: string;
-  /** 主が落ちたとき控え (Groq) で整形し直すか。 */
+  /** 控えをいつ呼ぶか (Rust 側 `config::FormatStrategy`)。 */
+  format_strategy: "parallel" | "sequential";
+  /** 控え (Groq) を整形に参加させるか。 */
   format_fallback_enabled: boolean;
   groq_format_model: string;
   /** 第 2 の控え (OpenRouter) の整形モデル。 */
@@ -484,6 +500,21 @@ function renderSession(s: SessionSummary) {
   );
 }
 
+const PROVIDER_NAME: Record<FormatProvider, string> = {
+  gemini: "Gemini",
+  groq: "Groq",
+  openrouter: "OpenRouter",
+};
+
+/**
+ * 「〜で整形」のバッジ。どこが整形したかを記録していない古い行では、
+ * 推し量らずに「控え」とだけ言う。
+ */
+function fallbackLabel(provider: string | null | undefined): string {
+  const name = PROVIDER_NAME[provider as FormatProvider];
+  return name ? `${name} で整形` : "控えで整形";
+}
+
 function renderResult(r: ResultPayload) {
   lastResult = r;
 
@@ -509,7 +540,7 @@ function renderResult(r: ResultPayload) {
         break;
       case "fallback_formatted":
         // 整形はできている (劣化ではない) ので、注意の琥珀とは別の色にする。
-        badge.textContent = "控えで整形";
+        badge.textContent = fallbackLabel(r.format_provider);
         badge.dataset.kind = "fallback";
         break;
       case "raw_fallback":
@@ -527,9 +558,14 @@ function renderResult(r: ResultPayload) {
       note.textContent = `整形できなかったため生転写を採用しました: ${r.outcome.reason}`;
       note.hidden = false;
     } else if (r.outcome.kind === "fallback_formatted") {
-      // 出力は良好なので小窓は黙っているが、ここでは主が落ちたことを言う。
-      // 主の障害が続いていることに気づける場所を 1 つは残す。
-      note.textContent = `主の整形が使えなかったため控えで整形しました: ${r.outcome.reason}`;
+      // 出力は良好なので小窓は黙っているが、ここでは主を採らなかったことを言う。
+      // 主の障害が続いていることに気づける場所を 1 つは残す。遅かっただけの
+      // 回まで「使えなかった」と書くと、障害だと読み違えるので分ける。
+      const why =
+        r.format_skip_kind === "slow"
+          ? "主の整形が遅かったため控えの結果を使いました"
+          : "主の整形が使えなかったため控えで整形しました";
+      note.textContent = `${why}: ${r.outcome.reason}`;
       note.hidden = false;
     } else {
       note.hidden = true;
@@ -1140,6 +1176,8 @@ function renderConfig(view: ConfigView) {
   if (language) language.value = view.language;
   const formatting = el<HTMLInputElement>("formatting-enabled");
   if (formatting) formatting.checked = view.formatting_enabled;
+  const formatStrategy = el<HTMLSelectElement>("format-strategy");
+  if (formatStrategy) formatStrategy.value = view.format_strategy;
   const formatFallback = el<HTMLInputElement>("format-fallback-enabled");
   if (formatFallback) formatFallback.checked = view.format_fallback_enabled;
   const groqFormatModel = el<HTMLInputElement>("groq-format-model");
@@ -1785,6 +1823,7 @@ async function saveSettings(event: Event) {
   const retention = el<HTMLInputElement>("history-retention");
   const deepContext = el<HTMLInputElement>("deep-context");
   const autoLearn = el<HTMLInputElement>("auto-learn");
+  const formatStrategy = el<HTMLSelectElement>("format-strategy");
   const formatFallback = el<HTMLInputElement>("format-fallback-enabled");
   const groqFormatModel = el<HTMLInputElement>("groq-format-model");
   const openrouterFormatModel = el<HTMLInputElement>("openrouter-format-model");
@@ -1820,6 +1859,8 @@ async function saveSettings(event: Event) {
     // 既定は有効。要素が見つからないときに false を送ると、UI の事故で
     // 控えが黙って切れ、Gemini が落ちた日に整形が丸ごと消える。
     format_fallback_enabled: formatFallback?.checked ?? true,
+    // 空の値 (選択肢に無い値を画面が知らないとき) は送らず、現在値を据え置く。
+    ...(formatStrategy?.value ? { format_strategy: formatStrategy.value } : {}),
     // 空文字は Rust 側 (`non_empty_or`) が既定へ倒す。入力欄が無いときだけ
     // 未指定にして、現在値を据え置く。
     ...(groqFormatModel ? { groq_format_model: groqFormatModel.value } : {}),
@@ -1928,10 +1969,9 @@ async function saveSettings(event: Event) {
   );
 }
 
-/** 履歴の結末バッジ。 */
+/** 履歴の結末バッジ。控えで整形した行は [`fallbackLabel`] が決める。 */
 const OUTCOME_BADGE: Record<string, string> = {
   formatted: "整形済",
-  fallback_formatted: "控えで整形",
   raw_fallback: "劣化",
   disabled: "整形オフ",
   untranscribed: "未転写",
@@ -1980,7 +2020,7 @@ function buildHistoryItem(row: SessionRow): HTMLLIElement {
   const badge = document.createElement("span");
   badge.className = "badge";
   // 控えで整形できた行は `formatted` でも `degraded` でもない第 3 の見た目。
-  // 出力は良好なので注意の琥珀は嘘になり、かといって主が落ちた事実は残る。
+  // 出力は良好なので注意の琥珀は嘘になり、かといって主を採らなかった事実は残る。
   badge.dataset.kind =
     row.outcome === "formatted"
       ? "formatted"
@@ -1989,7 +2029,10 @@ function buildHistoryItem(row: SessionRow): HTMLLIElement {
         : row.outcome === "untranscribed"
           ? "untranscribed"
           : "degraded";
-  badge.textContent = OUTCOME_BADGE[row.outcome] ?? row.outcome;
+  badge.textContent =
+    row.outcome === "fallback_formatted"
+      ? fallbackLabel(row.format_provider)
+      : (OUTCOME_BADGE[row.outcome] ?? row.outcome);
 
   const preview = document.createElement("span");
   preview.className = "history-preview";

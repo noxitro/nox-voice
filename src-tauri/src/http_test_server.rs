@@ -22,6 +22,8 @@ pub struct CannedResponse {
     pub body: String,
     /// 応答を書き始めるまでの待ち時間 (タイムアウト検証用)。
     pub delay: Duration,
+    /// 既定の見出しに足す応答ヘッダ。
+    pub headers: Vec<(&'static str, &'static str)>,
 }
 
 impl CannedResponse {
@@ -30,6 +32,7 @@ impl CannedResponse {
             status: 200,
             body: body.into(),
             delay: Duration::ZERO,
+            headers: Vec::new(),
         }
     }
 
@@ -38,6 +41,7 @@ impl CannedResponse {
             status,
             body: body.into(),
             delay: Duration::ZERO,
+            headers: Vec::new(),
         }
     }
 
@@ -46,7 +50,13 @@ impl CannedResponse {
             status: 200,
             body: "{}".to_string(),
             delay,
+            headers: Vec::new(),
         }
+    }
+
+    pub fn with_header(mut self, name: &'static str, value: &'static str) -> Self {
+        self.headers.push((name, value));
+        self
     }
 }
 
@@ -167,8 +177,13 @@ fn serve_one(
     }
 
     let mut out = stream;
+    let extra: String = response
+        .headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
         response.status,
         reason_phrase(response.status),
         response.body.len()
