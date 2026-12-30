@@ -18,11 +18,15 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
+import { FIRST_BOOT_TIMEOUT } from "./first-boot.mjs";
+
 const REPO = path.resolve(import.meta.dirname, "..");
 const EXE = process.env.NOX_E2E_EXE || path.join(REPO, "src-tauri", "target", "debug", "nox-voice.exe");
 const LOG = path.join(process.env.LOCALAPPDATA, "com.noxitro.nox-voice", "logs", "nox-voice.log");
 
-/** 1 個目が起動しきる (= フック設置ログが出る) のを待つ上限。 */
+/** 2 回目以降の起動で、起動しきる (= フック設置ログが出る) のを待つ上限。
+ *
+ * 1 個目だけは {@link FIRST_BOOT_TIMEOUT} まで待つ (WebView2 の最初の立ち上がりを含む)。 */
 const BOOT_TIMEOUT = 30000;
 /** 2 個目が自分で終了するのを待つ時間。
  *
@@ -138,7 +142,7 @@ async function main() {
     // --- S1: 1 個目は普通に起動する (これが通らないと以降は測れない)
     markLog();
     const first = launch();
-    const booted = await waitForLog("キーボードフックを設置", BOOT_TIMEOUT);
+    const booted = await waitForLog("キーボードフックを設置", FIRST_BOOT_TIMEOUT);
     record("S1 1 個目は普通に起動する", Boolean(booted), booted ?? "フック設置のログが出ない");
     if (!booted) throw new Error("1 個目が起動しない。以降は測定不能。");
 
