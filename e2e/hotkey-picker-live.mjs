@@ -26,6 +26,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { describeCdpFailure } from "./cdp-diagnose.mjs";
+import { FIRST_BOOT_TIMEOUT } from "./first-boot.mjs";
 
 const REPO = path.resolve(import.meta.dirname, "..");
 const EXE = process.env.NOX_E2E_EXE || path.join(REPO, "src-tauri", "target", "release", "nox-voice.exe");
@@ -75,7 +76,8 @@ class Cdp {
 }
 
 async function connect() {
-  const deadline = Date.now() + 30000;
+  // 起動のログは見ずにここで待つので、WebView2 の立ち上がりも含めて待つ。
+  const deadline = Date.now() + FIRST_BOOT_TIMEOUT;
   let lastError = null;
   for (;;) {
     try {

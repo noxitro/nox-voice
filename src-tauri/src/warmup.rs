@@ -179,7 +179,7 @@ mod tests {
         assert_eq!(origins(&cfg, false), vec![GROQ, GEMINI]);
     }
 
-    /// 「ローカルのみ」で整形もオフなら、外部通信は発生しない
+    /// 「ローカルのみ」で整形もオフなら、録音では外部へ何も送らない
     /// (README の約束)。接続だけでも破ってはいけない。
     #[test]
     fn local_only_without_formatting_contacts_nobody() {

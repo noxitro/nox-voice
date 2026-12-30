@@ -39,6 +39,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { describeCdpFailure } from "./cdp-diagnose.mjs";
+import { FIRST_BOOT_TIMEOUT } from "./first-boot.mjs";
 
 
 // 毎回ポートを変える。固定にすると前回の TIME_WAIT / 生き残りブラウザに
@@ -456,7 +457,11 @@ function killApp() {
   );
 }
 
-async function startApp() {
+/** アプリを起動し、フックが設置されるまで待つ。
+ *
+ * 最初の起動だけは、呼ぶ側が {@link FIRST_BOOT_TIMEOUT} を渡す (WebView2 の最初の
+ * 立ち上がりを含むため)。再起動はもう温まっているので、短い上限のままにする。 */
+async function startApp(bootTimeout = 30000) {
   markLog();
   app = spawn(EXE, [], {
     env: {
@@ -471,7 +476,7 @@ async function startApp() {
     stdio: "ignore",
     detached: false,
   });
-  const line = await waitForLog("キーボードフックを設置", 30000);
+  const line = await waitForLog("キーボードフックを設置", bootTimeout);
   if (!line) throw new Error("アプリが起動しない (フック設置のログが出ない)");
   // フック設置のログが出てからメッセージループが回り始めるまでの隙間を埋める。
   // ここを固定 sleep で済ませると、送ったキーが誰にも見られずに消える。
@@ -534,7 +539,7 @@ async function main() {
   fs.writeFileSync(CONFIG, JSON.stringify(testCfg, null, 2));
 
   try {
-    const hookLine = await startApp();
+    const hookLine = await startApp(FIRST_BOOT_TIMEOUT);
     console.log(`起動: ${hookLine.trim()}`);
     const pid = app.pid;
 
