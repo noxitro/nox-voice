@@ -389,7 +389,7 @@
                     <button type="button" id="openrouter-key-clear" disabled>キーを消す</button>
                   </div>
                   <small class="field-note" id="openrouter-key-note" aria-live="polite"
-                    >入れたときだけ、整形の第2の控えとして OpenRouter を使います。「キーを消す」で外れます。</small
+                    >入れたときだけ、整形の第2の控えとして OpenRouter を使います。「同時に頼む」(既定)では、録音のたびに整形の指示一式を送ります。「キーを消す」で外れます。</small
                   >
                 </div>
                 <p class="hint">
@@ -483,8 +483,9 @@
                 <p class="hint">
                   <strong>Groq へ送るのは整形の指示一式</strong>です。生転写・辞書・文体指示に
                   加え、画面コンテキストがオンなら<strong>画面のテキストも Groq へ送られます</strong>
-                  (「同時に頼む」では<strong>録音のたび</strong>)。音声は既に Groq(音声認識)へ送って
-                  いますが、画面のテキストは新しい送信先になります。オフにすると Groq には整形を頼まず、
+                  (「同時に頼む」では<strong>録音のたび</strong>)。これとは別に、クラウドの音声認識では、
+                  音声・辞書の表記と、画面コンテキストがオンなら画面のテキストの一部を、この設定に
+                  関係なく録音のたびに Groq へ送ります。オフにすると Groq には整形を頼まず、
                   Gemini が落ちたときは生転写がそのまま使われます(OpenRouter のキーがあれば
                   OpenRouter に頼みます)。
                 </p>
@@ -597,9 +598,9 @@
                   <svg class="warn-icon" aria-hidden="true"><use href="#icon-warn" /></svg>
                   <span>
                     オンにすると、録音開始時に<strong>前景アプリの画面に表示されている
-                    文章</strong>が読み取られ、認識・整形のためクラウド(Groq / Gemini)へ
-                    送信されます。パスワード欄は読み取りません。読み取った内容は履歴には
-                    保存されません。
+                    文章</strong>が読み取られ、認識・整形のためクラウド(Groq / Gemini。OpenRouter の
+                    キーを入れていれば OpenRouter にも)へ送信されます。パスワード欄は読み取りません。
+                    読み取った内容は履歴には保存されません。
                   </span>
                 </p>
                 <label class="checkbox">
