@@ -43,8 +43,8 @@
 //! # 接続の持ち方
 //!
 //! 接続はプールせず、操作ごとに開いて閉じる短命接続にする。
-//! 書き込みはファイナライズワーカー 1 本に直列化されており、
-//! 読み出しは UI コマンドからの短い問い合わせだけなので、
+//! 録音の書き込みはファイナライズワーカー 1 本に直列化されており、
+//! UI コマンドからは短い問い合わせと削除だけなので、
 //! ロックを跨いで持ち回る利点がない。
 
 use std::path::PathBuf;
@@ -410,26 +410,34 @@ impl HistoryStore {
     /// 行が持っている WAV を消し、消せたら `wav_path` を NULL にする。
     ///
     /// **テキストを書き終えた行にだけ使うこと。** 録音は戻らない。
-    fn release_audio(&self, id: i64) -> Result<(), HistoryError> {
+    ///
+    /// ファイルを消せなければ `Ok(false)`。`wav_path` は残す —
+    /// 外すと持ち主のいないファイルになる。`Err` は DB の失敗だけ。
+    fn release_audio(&self, id: i64) -> Result<bool, HistoryError> {
         let Some(path) = self.wav_path(id)? else {
-            return Ok(());
+            return Ok(true);
         };
-        // 消せなければ `wav_path` を残す。外すと持ち主のいないファイルになる。
-        remove_wav_files(&path).map_err(HistoryError::Query)?;
+        if let Err(e) = remove_wav_files(&path) {
+            log::warn!("再転写を終えた録音を削除できません (履歴 #{id}): {e}");
+            return Ok(false);
+        }
         self.connect()?
             .execute(
                 "UPDATE sessions SET wav_path = NULL WHERE id = ?1",
                 params![id],
             )
             .map_err(|e| HistoryError::Query(e.to_string()))?;
-        Ok(())
+        Ok(true)
     }
 
     /// テキストを回収済みなのに WAV を手放せていない行を片付ける。
     ///
     /// [`HistoryStore::update_transcription`] が途中で止まった分の続き。
-    /// 残すと、再転写ボタンが失敗し続けるうえ、保持期限でも消えない。
-    /// 戻り値は手放せた件数。消せないファイルは次の機会に回す。
+    /// 残すと、録音がディスクに残り続け、行も保持期限で消えない。
+    ///
+    /// 戻り値は手放せた件数。消せないファイルは飛ばして次の起動に回す。
+    /// DB の失敗はその場で `Err` にする (残りも同じ理由で失敗し、
+    /// 1 件ごとにロックを待つことになる)。
     pub fn release_transcribed_audio(&self) -> Result<usize, HistoryError> {
         let ids = {
             let conn = self.connect()?;
@@ -445,9 +453,8 @@ impl HistoryStore {
         };
         let mut released = 0;
         for id in ids {
-            match self.release_audio(id) {
-                Ok(()) => released += 1,
-                Err(e) => log::warn!("回収済みの録音を手放せません (履歴 #{id}): {e}"),
+            if self.release_audio(id)? {
+                released += 1;
             }
         }
         Ok(released)
@@ -1801,6 +1808,10 @@ mod tests {
         let row = db.store.get(id).expect("読める").expect("行");
         assert_eq!(row.formatted_text.as_deref(), Some("回収したテキスト。"));
         assert!(row.has_audio);
+        // DB の失敗は伝える。黙ると、済んだものとして試し直されない。
+        db.store
+            .release_transcribed_audio()
+            .expect_err("まだ書けない");
 
         allow_updates(&db);
         assert_eq!(db.store.release_transcribed_audio().expect("片付く"), 1);
@@ -2136,7 +2147,7 @@ mod tests {
     fn a_migration_that_fails_midway_leaves_nothing_behind() {
         let db = TempDb::new("migrate-atomic");
         let conn = db.store.connect().expect("開ける");
-        // 版 1 の列は足せるが、版 3 の列は上限 (2,000 列) で足せない表にする。
+        // 版 2 の列は足せるが、版 3 の列は上限 (2,000 列) で足せない表にする。
         let filler: String = (0..1_999).map(|i| format!("c{i},")).collect();
         conn.execute_batch(&format!(
             "DROP TABLE sessions;
@@ -2159,9 +2170,9 @@ mod tests {
         assert!(!added, "版は古いまま、列だけが残った");
     }
 
-    /// 画面とワーカーが同時に開いても、移行は 1 度だけ成功する。
+    /// 画面とワーカーが同時に古い DB を開いても、どちらも失敗しない。
     #[test]
-    fn concurrent_operations_migrate_once() {
+    fn concurrent_operations_survive_a_migration() {
         let db = TempDb::new("migrate-race");
         let conn = db.store.connect().expect("開ける");
         conn.execute_batch(
