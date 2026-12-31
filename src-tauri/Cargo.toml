@@ -100,6 +100,14 @@ png = "0.18"
 base64 = "0.23"
 tauri-plugin-autostart = "2.5"
 
+[dev-dependencies]
+# テストの偽の `IUIAutomationTextRange` (context.rs) を実装するのに要る。
+# 引数の型 (VARIANT / SAFEARRAY) が、この 2 つの機能の奥にある。
+windows = { version = "0.62", features = [
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+] }
+
 [features]
 default = []
 
