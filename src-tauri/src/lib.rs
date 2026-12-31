@@ -288,6 +288,8 @@ struct AppState {
     finalize_rx: Receiver<WorkerJob>,
     /// 履歴 DB (R4)。
     history: HistoryStore,
+    /// 起動時の履歴の準備 ([`initialize_history`]) が済んだか。
+    history_ready: std::sync::atomic::AtomicBool,
     /// 再転写が進行中の履歴 ID。多重発火を弾く。
     retranscribing: Mutex<std::collections::HashSet<i64>>,
     /// レベル送出の世代。停止済みの録音のスレッドが凍った値を出し続けるのを防ぐ。
@@ -348,6 +350,7 @@ impl AppState {
                 config::dotenv_path().map(std::path::Path::to_path_buf),
             ),
             history: HistoryStore::new(db_path),
+            history_ready: std::sync::atomic::AtomicBool::new(false),
             retranscribing: Mutex::new(std::collections::HashSet::new()),
             level_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             http,
@@ -2284,6 +2287,11 @@ fn finalize_worker(app: AppHandle, rx: Receiver<WorkerJob>) {
             // 小窓は結果を少し見せてから自分で消える (overlay.ts 側)。
             // ここでは録音が続いていないことだけ確かめる。
         }
+        // DB がロックされていると数秒待つ。次の録音を待たせないよう、
+        // 手が空いているときだけ試す。
+        if rx.is_empty() && !app.state::<AppState>().is_recording() {
+            retry_history_setup(&app);
+        }
     }
     log::info!("ファイナライズワーカーを終了");
 }
@@ -3792,32 +3800,83 @@ fn emit_history_changed(app: &AppHandle) {
     }
 }
 
-/// 起動時の履歴セットアップ: スキーマ作成 → 期限切れ削除 → 失敗 WAV 取り込み。
+/// 起動時の履歴の準備。
 ///
-/// どれが失敗してもアプリは起動する (履歴は補助機能で、録音と注入が本体)。
+/// 失敗してもアプリは起動する (履歴は補助機能で、録音と注入が本体)。
+/// 済まなかった分は [`retry_history_setup`] が試し直す。
 fn initialize_history(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    if let Err(e) = state.history.initialize() {
+    if let Err(e) = try_history_setup(app) {
         log::error!("{e}");
-        emit_error(app, &e.to_string());
+        emit_error(app, &e);
+    }
+}
+
+/// 起動時に済まなかった履歴の準備を試し直す。済んでいれば何もしない。
+///
+/// 常駐アプリは何日も起動しっぱなしになる。起動した瞬間のロックや
+/// ディスク不足だけで、次の起動まで取り込みを止めない。
+/// 保存そのものは [`HistoryStore`] が接続のたびに移行を試すので、
+/// これを待たずに直る。
+///
+/// ワーカーから仕事の後に呼ぶ。貼り付けの前に挟むと、待たせてしまう。
+fn retry_history_setup(app: &AppHandle) {
+    let ready = &app.state::<AppState>().history_ready;
+    if ready.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-
-    let cfg = state.config.snapshot();
-    enforce_retention(app, cfg.history_retention_days);
-
-    if cfg.history_enabled {
-        match import_failed_recordings(&state.history, &state.failed_dir) {
-            Ok(0) => {}
-            Ok(n) => log::info!("未転写の録音 {n} 件を履歴に取り込みました"),
-            Err(e) => log::warn!("失敗録音の取り込みに失敗: {e}"),
-        }
+    match try_history_setup(app) {
+        Ok(()) => log::info!("起動時に済まなかった履歴の準備が終わりました"),
+        // 起動時に一度知らせてある。録音のたびには騒がない。
+        Err(e) => log::warn!("履歴の準備をまだ終えられません: {e}"),
     }
+    // 途中で止まっても、取り込めた分は一覧に出す。
+    emit_history_changed(app);
+}
 
+fn try_history_setup(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let cfg = state.config.snapshot();
+    set_up_history(&state.history, &state.failed_dir, cfg.history_enabled)?;
+    state
+        .history_ready
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+
+    enforce_retention(app, cfg.history_retention_days);
     match state.history.count() {
         Ok(n) => log::info!("履歴 {n} 件を保持しています"),
         Err(e) => log::warn!("履歴の件数を取得できません: {e}"),
     }
+    Ok(())
+}
+
+/// スキーマ作成 → 失敗 WAV の取り込み → 回収済みの録音の片付け。
+///
+/// 何度呼んでもよい。**どれかが済まなければ `Err`** — 黙って `Ok` を返すと、
+/// 済んだものとして試し直されず、次の起動まで録音が履歴に出ない。
+///
+/// 最初の失敗で止まるので、大事な順に並べる。片付けが遅れても
+/// 何も失われないが、取り込みが遅れると録音が見えないまま。
+fn set_up_history(
+    history: &HistoryStore,
+    failed_dir: &std::path::Path,
+    import: bool,
+) -> Result<(), String> {
+    history.initialize().map_err(|e| e.to_string())?;
+
+    if import {
+        let imported = import_failed_recordings(history, failed_dir)?;
+        if imported > 0 {
+            log::info!("未転写の録音 {imported} 件を履歴に取り込みました");
+        }
+    }
+
+    let released = history
+        .release_transcribed_audio()
+        .map_err(|e| format!("再転写を終えた録音を片付けられません: {e}"))?;
+    if released > 0 {
+        log::info!("再転写を終えていた録音 {released} 件を片付けました");
+    }
+    Ok(())
 }
 
 /// `failed/` に残っている WAV を「未転写」行として履歴へ取り込む。
@@ -3840,59 +3899,79 @@ fn import_failed_recordings(
         if path.extension().and_then(|e| e.to_str()) != Some("wav") {
             continue;
         }
-        let Some(path_str) = path.to_str() else {
-            log::warn!("退避 WAV のパスを文字列にできません: {}", path.display());
-            continue;
-        };
-
-        // 退避時に書いたメタ情報 (無ければ既定値で登録する)。
-        let meta = std::fs::read_to_string(path.with_extension("json"))
-            .ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
-        let get_u64 = |key: &str| -> u64 {
-            meta.as_ref()
-                .and_then(|m| m.get(key))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0)
-        };
-
-        let draft = SessionDraft {
-            started_at_ms: get_u64("started_at_ms"),
-            duration_ms: get_u64("duration_ms"),
-            target_process: meta
-                .as_ref()
-                .and_then(|m| m.get("target_process"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("<unknown>")
-                .to_string(),
-            target_hwnd: meta
-                .as_ref()
-                .and_then(|m| m.get("target_hwnd"))
-                .and_then(serde_json::Value::as_i64)
-                .unwrap_or(0) as isize,
-            raw_text: None,
-            formatted_text: None,
-            outcome: history::OUTCOME_UNTRANSCRIBED.to_string(),
-            outcome_reason: meta
-                .as_ref()
-                .and_then(|m| m.get("error"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string),
-            stt_ms: None,
-            format_ms: None,
-            wav_path: Some(path_str.to_string()),
-            style_profile: None,
-            format_provider: None,
-            format_skip_kind: None,
-        };
-
-        match history.insert_untranscribed(&draft) {
-            Ok(Some(_)) => imported += 1,
-            Ok(None) => {}
-            Err(e) => log::warn!("{} を取り込めません: {e}", path.display()),
+        // 最初の失敗で打ち切る。DB に書けないなら残りも同じで、
+        // 1 件ごとにロックを待つと、後ろの録音の処理まで遅れる。
+        if import_failed_recording(history, &path)
+            .map_err(|e| format!("{} を取り込めません: {e}", path.display()))?
+        {
+            imported += 1;
         }
     }
     Ok(imported)
+}
+
+/// 退避 WAV 1 件を取り込む。新しく載せたら `true`。
+fn import_failed_recording(
+    history: &HistoryStore,
+    path: &std::path::Path,
+) -> Result<bool, history::HistoryError> {
+    let Some(path_str) = path.to_str() else {
+        log::warn!("退避 WAV のパスを文字列にできません: {}", path.display());
+        return Ok(false);
+    };
+
+    // 退避時に書いたメタ情報 (無ければ既定値で登録する)。
+    let meta = std::fs::read_to_string(path.with_extension("json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    let get_u64 = |key: &str| -> u64 {
+        meta.as_ref()
+            .and_then(|m| m.get(key))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    };
+
+    let draft = SessionDraft {
+        started_at_ms: get_u64("started_at_ms"),
+        duration_ms: get_u64("duration_ms"),
+        target_process: meta
+            .as_ref()
+            .and_then(|m| m.get("target_process"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("<unknown>")
+            .to_string(),
+        target_hwnd: meta
+            .as_ref()
+            .and_then(|m| m.get("target_hwnd"))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0) as isize,
+        raw_text: None,
+        formatted_text: None,
+        outcome: history::OUTCOME_UNTRANSCRIBED.to_string(),
+        outcome_reason: meta
+            .as_ref()
+            .and_then(|m| m.get("error"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        stt_ms: None,
+        format_ms: None,
+        wav_path: Some(path_str.to_string()),
+        style_profile: None,
+        format_provider: None,
+        format_skip_kind: None,
+    };
+
+    let Some(id) = history.insert_untranscribed(&draft)? else {
+        return Ok(false);
+    };
+    // 一覧を取ってからここまでの間に、画面から削除されたかもしれない。
+    // 削除はファイル → 行の順なので、行を作れたのにファイルが無ければ
+    // 削除済みのもの。残すと、消した履歴が音声の無い行として戻る。
+    if matches!(path.try_exists(), Ok(false)) {
+        history.delete(id)?;
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// 履歴の未転写行を、退避 WAV から転写し直す。
@@ -3974,7 +4053,13 @@ fn retranscribe(app: &AppHandle, id: i64) {
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    emit_background_error(app, &format!("再転写の結果を保存できません: {e}"));
+                    // 保存できなければ録音は消していない。もう一度試せる。
+                    emit_background_error(
+                        app,
+                        &format!(
+                            "再転写の結果を保存できません: {e}\n録音は残っているので、もう一度試せます"
+                        ),
+                    );
                     return;
                 }
             }
@@ -5329,6 +5414,91 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&db_dir);
         let _ = std::fs::remove_dir_all(&failed_dir);
+    }
+
+    /// 起動時に DB を開けなくても、後から準備をやり直せる。
+    #[test]
+    fn history_setup_can_be_retried_after_a_failed_start() {
+        let db_dir = temp_dir("late-setup-db");
+        let failed_dir = temp_dir("late-setup-wav");
+        save_failed_recording(&failed_dir, &sample_recording(), "失敗").expect("退避できる");
+        // DB の場所をフォルダで塞いで、開けなくする。
+        let db_path = db_dir.join("nox-voice.db");
+        std::fs::create_dir_all(&db_path).expect("作れる");
+        let store = HistoryStore::new(db_path.clone());
+        set_up_history(&store, &failed_dir, true).expect_err("開けない");
+
+        std::fs::remove_dir(&db_path).expect("空ける");
+        set_up_history(&store, &failed_dir, true).expect("やり直せる");
+        set_up_history(&store, &failed_dir, true).expect("何度呼んでもよい");
+        let rows = store.recent(10, None).expect("読める");
+        assert_eq!(rows.len(), 1, "飛ばした録音が 1 度だけ取り込まれる");
+        assert!(rows[0].has_audio);
+
+        let _ = std::fs::remove_dir_all(&db_dir);
+        let _ = std::fs::remove_dir_all(&failed_dir);
+    }
+
+    /// DB は開けるが書けないだけのときも、済んだことにしない。
+    #[test]
+    fn history_setup_is_not_finished_until_recordings_are_imported() {
+        let (db_dir, store) = temp_store("unfinished-setup-db");
+        let failed_dir = temp_dir("unfinished-setup-wav");
+        save_failed_recording(&failed_dir, &sample_recording(), "失敗").expect("退避できる");
+        let conn = rusqlite::Connection::open(db_dir.join("nox-voice.db")).expect("開ける");
+        conn.execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON sessions
+             BEGIN SELECT RAISE(ABORT, '書けない'); END;",
+        )
+        .expect("仕込める");
+        set_up_history(&store, &failed_dir, true).expect_err("取り込めていない");
+
+        conn.execute_batch("DROP TRIGGER refuse").expect("外せる");
+        set_up_history(&store, &failed_dir, true).expect("やり直せる");
+        assert_eq!(store.count().expect("読める"), 1);
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&db_dir);
+        let _ = std::fs::remove_dir_all(&failed_dir);
+    }
+
+    /// 片付けの失敗も伝える。取り込みは、それを待たずに済ませる。
+    #[test]
+    fn a_failed_cleanup_is_reported_without_blocking_the_import() {
+        let (db_dir, store) = temp_store("cleanup-refused-db");
+        let failed_dir = temp_dir("cleanup-refused-wav");
+        save_failed_recording(&failed_dir, &sample_recording(), "失敗").expect("退避できる");
+        let conn = rusqlite::Connection::open(db_dir.join("nox-voice.db")).expect("開ける");
+        // 転写を終えたのに録音を手放せていない行と、その片付けを断る仕掛け。
+        conn.execute_batch(
+            "INSERT INTO sessions
+                 (started_at_ms, duration_ms, target_process, target_hwnd,
+                  raw_text, outcome, wav_path, created_at_ms)
+             VALUES (1, 1, 'notepad.exe', 1, '生', 'formatted', 'nox-no-such.wav', 1);
+             CREATE TRIGGER refuse BEFORE UPDATE ON sessions
+             BEGIN SELECT RAISE(ABORT, '書けない'); END;",
+        )
+        .expect("仕込める");
+
+        set_up_history(&store, &failed_dir, true).expect_err("片付いていない");
+        assert_eq!(store.untranscribed_count().expect("読める"), 1);
+
+        conn.execute_batch("DROP TRIGGER refuse").expect("外せる");
+        set_up_history(&store, &failed_dir, true).expect("やり直せる");
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&db_dir);
+        let _ = std::fs::remove_dir_all(&failed_dir);
+    }
+
+    /// 取り込みの途中で画面から削除された録音を、行だけ復活させない。
+    #[test]
+    fn a_recording_deleted_during_the_import_does_not_come_back() {
+        let (db_dir, store) = temp_store("import-deleted-db");
+        let gone = temp_dir("import-deleted-wav").join("1.wav");
+        assert!(!import_failed_recording(&store, &gone).expect("エラーにはしない"));
+        assert_eq!(store.count().expect("読める"), 0);
+        let _ = std::fs::remove_dir_all(&db_dir);
     }
 
     /// DB が壊れていても音声は失わない (R4 の最後の砦)。
