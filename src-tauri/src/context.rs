@@ -298,9 +298,11 @@ pub(crate) fn read_element_capped(
         Keep::Tail => cap.saturating_add(LENGTH_PROBE),
     };
     if let Some((text, source)) = read_body(element, request) {
-        // `TextPattern` の本文が上限を超えて返ってきたら、文書の**先頭**で
-        // 切れている。`trim_to` で末尾を残しても、もう先頭側しか無いので、
-        // キャレットの手前を読み直す。上限までなら全文が取れている。
+        // `TextPattern` の本文が上限を超えて返ってきたら、上限より長い文書。
+        // 返るのは**先頭**からなので、`trim_to` で末尾を残しても先頭側しか
+        // 残らない。キャレットの手前を読み直す。上限までなら全文が取れている。
+        // 数えるのは UTF-16。絵文字の多い文書は、上限より文字数が少なくても
+        // 読み直す側に入る。
         let cut_at_head = keep == Keep::Tail
             && source == ContextSource::TextPattern
             && text.encode_utf16().count() > cap;
@@ -1057,11 +1059,12 @@ mod tests {
     }
 
     /// ページの中の欄を、`caret` にキャレットがあるものとして読む。
+    /// `None` は、キャレットを教えてくれない相手。
     /// 位置はどれもページの先頭から数える。
     fn read_field(
         page: &str,
         field: std::ops::Range<usize>,
-        caret: usize,
+        caret: Option<usize>,
         quirks: Quirks,
     ) -> Option<String> {
         let page = std::rc::Rc::new(page.chars().collect::<Vec<_>>());
@@ -1076,7 +1079,7 @@ mod tests {
         };
         text_before(
             &range(field.start, field.end),
-            Some(&range(caret, caret)),
+            caret.map(|at| range(at, at)).as_ref(),
             10,
         )
     }
@@ -1093,7 +1096,7 @@ mod tests {
     fn text_before_the_focused_field_is_never_read() {
         // 別の欄の値や、`must_not_read` を通っていない欄が混ざる所。
         let field = field_in_page();
-        let read = |caret| read_field(PAGE, field.clone(), field.start + caret, ORDINARY);
+        let read = |caret| read_field(PAGE, field.clone(), Some(field.start + caret), ORDINARY);
         assert_eq!(read(0), None, "手前に何も無い");
         assert_eq!(read(3).as_deref(), Some("012"));
         assert_eq!(read(10).as_deref(), Some("0123456789"));
@@ -1107,7 +1110,7 @@ mod tests {
         let field = field_in_page();
         for caret in [0, field.start - 1, field.end + 1, PAGE.chars().count()] {
             assert_eq!(
-                read_field(PAGE, field.clone(), caret, ORDINARY).as_deref(),
+                read_field(PAGE, field.clone(), Some(caret), ORDINARY).as_deref(),
                 Some("abcdefghij"),
                 "キャレットがページの {caret} 文字目"
             );
@@ -1121,7 +1124,23 @@ mod tests {
             comparable: false,
             ..ORDINARY
         };
-        assert_eq!(read_field(PAGE, field.clone(), field.start + 3, quirks), None);
+        for caret in [Some(field.start + 3), None] {
+            assert_eq!(read_field(PAGE, field.clone(), caret, quirks), None, "{caret:?}");
+        }
+    }
+
+    #[test]
+    fn a_field_without_a_caret_is_read_from_its_end() {
+        let field = field_in_page();
+        assert_eq!(
+            read_field(PAGE, field.clone(), None, ORDINARY).as_deref(),
+            Some("abcdefghij")
+        );
+        // 上限より短い欄でも、手前の文章までは戻らない。
+        assert_eq!(
+            read_field(PAGE, field.start..field.start + 4, None, ORDINARY).as_deref(),
+            Some("0123")
+        );
     }
 
     #[test]
@@ -1134,7 +1153,7 @@ mod tests {
             unit: 11,
             ..ORDINARY
         };
-        let text = read_field(&page, 0..end, end, quirks).expect("手前の文章");
+        let text = read_field(&page, 0..end, Some(end), quirks).expect("手前の文章");
         assert!(text.ends_with("直前の目印"));
     }
 
