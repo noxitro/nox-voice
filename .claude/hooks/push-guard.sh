@@ -12,13 +12,29 @@
 # ほかを止めると、復旧のための git clone などまで止まるため。
 set -uo pipefail
 
-input=$(cat)
-
 deny() {
   echo "push-guard: $1" >&2
   echo "  自分で設定を変えずに、ユーザーに導入か更新を頼む (github-templates の README「手元で有効にする」)。" >&2
   exit 2
 }
+
+# フックの中のコマンドを動かせなかったとき (メモリ不足など) は、どの入力でも止める。空になった値を「push と関係しない」や
+# 「共通のフックが無い」と読むと、確認も検査もせずに通してしまう。
+retry() {
+  echo "push-guard: フックの中のコマンドを動かせず、$1を読めなかった (メモリ不足など)。" >&2
+  echo "  少し待ってから、同じ操作をもう一度行う。続くようならユーザーに伝える。" >&2
+  exit 2
+}
+
+# 終了コード $1 が git の答えなら真 (0 は値がある、1 と 128 は値が無いか読めない)。ほかは git を動かせなかったとき。
+# git の入っていない環境は、共通のフックが無いときと同じに扱う (止め続けると、git を入れることもできない)。
+answered() {
+  case $1 in 0 | 1 | 128) return 0 ;; esac
+  ! command -v git >/dev/null
+}
+
+# Claude Code は必ず JSON を渡す。空なのは、cat を動かせなかったとき。
+if ! input=$(cat) || [ -z "$input" ]; then retry "入力"; fi
 
 # 本体が無いときに止める範囲。本体の判定とは別で、入口を配ったあとは変えない。
 push_related() {
@@ -29,14 +45,19 @@ push_related() {
 }
 
 # --type=path で、~ と ~user を git と同じに展開させる。
-hp=$(git config --type=path core.hooksPath 2>/dev/null || git config core.hooksPath 2>/dev/null || true)
+hp=$(git config --type=path core.hooksPath 2>/dev/null || git config core.hooksPath 2>/dev/null)
+answered $? || retry "core.hooksPath の設定"
 if [ -z "$hp" ]; then
   push_related || exit 0
   deny "core.hooksPath が設定されていない (共通のフックが入っていない) ので、push を確かめられない。"
 fi
 case "$hp" in
   /* | [A-Za-z]:[\\/]* | '~'*) ;;
-  *) hp="$(git rev-parse --show-toplevel 2>/dev/null)/$hp" ;;
+  *)
+    top=$(git rev-parse --show-toplevel 2>/dev/null)
+    answered $? || retry "リポジトリの最上位の場所"
+    hp="$top/$hp"
+    ;;
 esac
 case "$hp" in '~/'*) hp="${HOME:-}${hp#\~}" ;; esac
 body="${hp%/}/../claude-hooks/push-guard.sh"
