@@ -683,63 +683,56 @@ impl HistoryStore {
     ///
     /// 退避 WAV も消す。残すと次の起動で復活し、「すべて削除」が嘘になる。
     /// 消せなかったファイルを持つ行だけは残し、その事実を返す。
+    ///
+    /// 消している間に取り込まれた録音は、一覧に残す。行だけを消すと、
+    /// 残ったファイルが次の起動で「消したはずの履歴」として戻る。
     pub fn clear(&self) -> Result<Removal, HistoryError> {
-        let conn = self.connect()?;
-        // 音声を持つ行は id つきで拾う。パスの部分一致で生存判定すると、
-        // 別のパスの部分文字列になっている行まで巻き添えにする。
-        let owned: Vec<(i64, String)> = {
-            let mut stmt = conn
-                .prepare("SELECT id, wav_path FROM sessions WHERE wav_path IS NOT NULL")
-                .map_err(|e| HistoryError::Query(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })
-                .map_err(|e| HistoryError::Query(e.to_string()))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| HistoryError::Query(e.to_string()))?;
-            rows
-        };
+        self.clear_rows(self.rows_with_audio()?)
+    }
 
+    /// 音声を持つ行の (id, パス)。
+    fn rows_with_audio(&self) -> Result<Vec<(i64, String)>, HistoryError> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare("SELECT id, wav_path FROM sessions WHERE wav_path IS NOT NULL")
+            .map_err(|e| HistoryError::Query(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| HistoryError::Query(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| HistoryError::Query(e.to_string()))?;
+        Ok(rows)
+    }
+
+    /// 音声の無い行の全部と、`owned` のうちファイルを消せた行を消す。
+    ///
+    /// 音声を持つ行は **id で消す**。条件で消すと、`owned` を作った後に
+    /// ワーカーが載せた行まで、ファイルを残したまま消してしまう。
+    fn clear_rows(&self, owned: Vec<(i64, String)>) -> Result<Removal, HistoryError> {
+        let conn = self.connect()?;
         let mut removed = 0usize;
         let mut failures = Vec::new();
-        let mut stuck: Vec<i64> = Vec::new();
+        let mut rows = 0u64;
         for (id, path) in owned {
             match remove_wav_files(&path) {
-                Ok(()) => removed += 1,
+                Ok(()) => {
+                    removed += 1;
+                    rows += conn
+                        .execute("DELETE FROM sessions WHERE id = ?1", params![id])
+                        .map_err(|e| HistoryError::Query(e.to_string()))?
+                        as u64;
+                }
                 Err(e) => {
                     log::error!("退避 WAV を削除できません: {e}");
                     failures.push(path);
-                    stuck.push(id);
                 }
             }
         }
-
-        // ファイルを手放せなかった行だけ残す (孤児を作らない)。
-        let rows = if stuck.is_empty() {
-            conn.execute("DELETE FROM sessions", [])
-                .map_err(|e| HistoryError::Query(e.to_string()))? as u64
-        } else {
-            let ids: Vec<i64> = {
-                let mut stmt = conn
-                    .prepare("SELECT id FROM sessions")
-                    .map_err(|e| HistoryError::Query(e.to_string()))?;
-                let rows = stmt
-                    .query_map([], |row| row.get::<_, i64>(0))
-                    .map_err(|e| HistoryError::Query(e.to_string()))?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| HistoryError::Query(e.to_string()))?;
-                rows
-            };
-            let mut deleted = 0u64;
-            for id in ids.into_iter().filter(|id| !stuck.contains(id)) {
-                deleted += conn
-                    .execute("DELETE FROM sessions WHERE id = ?1", params![id])
-                    .map_err(|e| HistoryError::Query(e.to_string()))?
-                    as u64;
-            }
-            deleted
-        };
+        rows += conn
+            .execute("DELETE FROM sessions WHERE wav_path IS NULL", [])
+            .map_err(|e| HistoryError::Query(e.to_string()))? as u64;
 
         Ok(Removal {
             rows,
@@ -1819,6 +1812,26 @@ mod tests {
         // まだ転写していない録音には触れない。
         assert!(pending_wav.exists());
         assert!(db.store.wav_path(pending).expect("読める").is_some());
+    }
+
+    /// 全消去の途中で取り込まれた録音は、行だけ消さない。
+    /// 消すと、残ったファイルが次の起動で履歴に戻る。
+    #[test]
+    fn clearing_spares_a_recording_that_arrives_midway() {
+        let db = TempDb::new("clear-midway");
+        db.store.insert(&draft(1)).expect("書ける");
+        let (_, wav) = seed_pending(&db, "listed");
+        let owned = db.store.rows_with_audio().expect("読める");
+        let (late, late_wav) = seed_pending(&db, "late");
+
+        let removal = db.store.clear_rows(owned).expect("消せる");
+        assert_eq!((removal.rows, removal.wavs_removed), (2, 1));
+        assert!(!wav.exists());
+        assert!(late_wav.exists());
+        assert!(
+            db.store.get(late).expect("読める").is_some(),
+            "持ち主のいないファイルになった"
+        );
     }
 
     /// 消せないファイルは、行が持ち主のまま残る (孤児にしない)。

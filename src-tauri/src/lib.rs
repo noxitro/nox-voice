@@ -3825,13 +3825,12 @@ fn retry_history_setup(app: &AppHandle) {
         return;
     }
     match try_history_setup(app) {
-        Ok(()) => {
-            log::info!("起動時に済まなかった履歴の準備が終わりました");
-            emit_history_changed(app);
-        }
+        Ok(()) => log::info!("起動時に済まなかった履歴の準備が終わりました"),
         // 起動時に一度知らせてある。録音のたびには騒がない。
         Err(e) => log::warn!("履歴の準備をまだ終えられません: {e}"),
     }
+    // 途中で止まっても、取り込めた分は一覧に出す。
+    emit_history_changed(app);
 }
 
 fn try_history_setup(app: &AppHandle) -> Result<(), String> {
@@ -3850,10 +3849,13 @@ fn try_history_setup(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// スキーマ作成 → 回収済みの録音の片付け → 失敗 WAV の取り込み。
+/// スキーマ作成 → 失敗 WAV の取り込み → 回収済みの録音の片付け。
 ///
 /// 何度呼んでもよい。**どれかが済まなければ `Err`** — 黙って `Ok` を返すと、
 /// 済んだものとして試し直されず、次の起動まで録音が履歴に出ない。
+///
+/// 最初の失敗で止まるので、大事な順に並べる。片付けが遅れても
+/// 何も失われないが、取り込みが遅れると録音が見えないまま。
 fn set_up_history(
     history: &HistoryStore,
     failed_dir: &std::path::Path,
@@ -3861,18 +3863,18 @@ fn set_up_history(
 ) -> Result<(), String> {
     history.initialize().map_err(|e| e.to_string())?;
 
-    let released = history
-        .release_transcribed_audio()
-        .map_err(|e| format!("再転写を終えた録音を片付けられません: {e}"))?;
-    if released > 0 {
-        log::info!("再転写を終えていた録音 {released} 件を片付けました");
-    }
-
     if import {
         let imported = import_failed_recordings(history, failed_dir)?;
         if imported > 0 {
             log::info!("未転写の録音 {imported} 件を履歴に取り込みました");
         }
+    }
+
+    let released = history
+        .release_transcribed_audio()
+        .map_err(|e| format!("再転写を終えた録音を片付けられません: {e}"))?;
+    if released > 0 {
+        log::info!("再転写を終えていた録音 {released} 件を片付けました");
     }
     Ok(())
 }
@@ -5454,6 +5456,35 @@ mod tests {
         conn.execute_batch("DROP TRIGGER refuse").expect("外せる");
         set_up_history(&store, &failed_dir, true).expect("やり直せる");
         assert_eq!(store.count().expect("読める"), 1);
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&db_dir);
+        let _ = std::fs::remove_dir_all(&failed_dir);
+    }
+
+    /// 片付けの失敗も伝える。取り込みは、それを待たずに済ませる。
+    #[test]
+    fn a_failed_cleanup_is_reported_without_blocking_the_import() {
+        let (db_dir, store) = temp_store("cleanup-refused-db");
+        let failed_dir = temp_dir("cleanup-refused-wav");
+        save_failed_recording(&failed_dir, &sample_recording(), "失敗").expect("退避できる");
+        let conn = rusqlite::Connection::open(db_dir.join("nox-voice.db")).expect("開ける");
+        // 転写を終えたのに録音を手放せていない行と、その片付けを断る仕掛け。
+        conn.execute_batch(
+            "INSERT INTO sessions
+                 (started_at_ms, duration_ms, target_process, target_hwnd,
+                  raw_text, outcome, wav_path, created_at_ms)
+             VALUES (1, 1, 'notepad.exe', 1, '生', 'formatted', 'nox-no-such.wav', 1);
+             CREATE TRIGGER refuse BEFORE UPDATE ON sessions
+             BEGIN SELECT RAISE(ABORT, '書けない'); END;",
+        )
+        .expect("仕込める");
+
+        set_up_history(&store, &failed_dir, true).expect_err("片付いていない");
+        assert_eq!(store.untranscribed_count().expect("読める"), 1);
+
+        conn.execute_batch("DROP TRIGGER refuse").expect("外せる");
+        set_up_history(&store, &failed_dir, true).expect("やり直せる");
 
         drop(conn);
         let _ = std::fs::remove_dir_all(&db_dir);
