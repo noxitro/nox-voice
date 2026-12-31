@@ -34,7 +34,8 @@
 //!    (「消したつもりで残っている」を作らない)。
 //! 2. **`wav_path` を持つ行は保持期限で消さない**。まだ回収されていない
 //!    データであり、消せば取り込み → 削除の無限ループになる。
-//! 3. **再転写に成功したらファイルを消して `wav_path` を NULL にする**。
+//! 3. **再転写に成功したら、テキストを書いてからファイルを消し、
+//!    最後に `wav_path` を NULL にする**。
 //!    通常の録音と同じ状態へ収束させ、以後は保持期限の対象になる。
 //!    ファイルを消せなかった場合は所有権 (`wav_path`) を保持したままにする —
 //!    テキストは守られ、孤児ファイルも生まれない。
@@ -49,7 +50,7 @@
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
 
 /// スキーマのバージョン。`PRAGMA user_version` で管理する。
@@ -222,7 +223,15 @@ impl HistoryStore {
         Self { path }
     }
 
-    /// 操作ごとの短命接続を開く。
+    /// 操作ごとの短命接続を開く。スキーマが古ければ、ここで移行する。
+    ///
+    /// 移行を起動時の 1 回だけにすると、そのとき失敗した (ロック・ディスク不足)
+    /// 起動では、列が足りないまま保存が失敗し続ける。版を読むだけなら
+    /// 接続を開くのに比べて無視できるので、毎回確かめて試し直す。
+    ///
+    /// **新しすぎる版はここでは拒まない。** 知らせるのは
+    /// [`HistoryStore::initialize`] の役目で、旧版へ戻した人の保存と一覧まで
+    /// 止めない (足りない列は無いので動く)。
     fn connect(&self) -> Result<Connection, HistoryError> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
@@ -238,13 +247,23 @@ impl HistoryStore {
         // 他の接続が書いている間、少し待つ (即エラーにしない)。
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(|e| HistoryError::Open(e.to_string()))?;
+        if schema_version(&conn)? < SCHEMA_VERSION {
+            migrate(&conn)?;
+        }
         Ok(conn)
     }
 
-    /// スキーマを作成・移行する。起動時に一度呼ぶ。
+    /// スキーマを作成・移行し、扱える版かを確かめる。起動時に呼ぶ。
+    ///
+    /// このアプリより新しい版なら `Err`。
     pub fn initialize(&self) -> Result<(), HistoryError> {
-        let conn = self.connect()?;
-        migrate(&conn)
+        let version = schema_version(&self.connect()?)?;
+        if version > SCHEMA_VERSION {
+            return Err(HistoryError::Migrate(format!(
+                "履歴データベースの版 ({version}) がこのアプリ ({SCHEMA_VERSION}) より新しいため開けません"
+            )));
+        }
+        Ok(())
     }
 
     /// 注入前の 1 件を書く。戻り値は行 ID。
@@ -327,9 +346,19 @@ impl HistoryStore {
     /// 収束させる。そうしないと「保持期限で行が消える → 残ったファイルが
     /// 未転写として再登録される」ループで、回収したテキストが失われる。
     ///
-    /// ファイルを削除できなかった場合は `wav_path` を保持したままにする。
-    /// 行がファイルの持ち主であり続けるので孤児は生まれず、
-    /// テキストも保存される (保持期限の対象外のままになる)。
+    /// # 順序が要点
+    ///
+    /// 1. テキストを書く (`wav_path` には触れない)
+    /// 2. ファイルを消す
+    /// 3. `wav_path` を NULL にする
+    ///
+    /// 先にファイルを消すと、1 の失敗 (ディスク不足・ロック) で録音も
+    /// テキストも残らない。3 を 1 と一緒に行うと、2 の失敗で持ち主のいない
+    /// ファイルが残る。この順なら、どこで止まってもテキストか録音のどちらかは
+    /// 残り、行がファイルの持ち主であり続ける。
+    ///
+    /// 1 の後で止まった行は、[`HistoryStore::release_transcribed_audio`] が
+    /// 次の起動で片付ける。ここではエラーにしない (テキストは守られている)。
     ///
     /// 戻り値は更新した行数。**0 なら行が消えている** (処理中に削除された)。
     /// 呼び出し側は 0 を黙って捨てず、結果が行き場を失ったことを知らせること。
@@ -338,18 +367,6 @@ impl HistoryStore {
         id: i64,
         update: &TranscriptionUpdate<'_>,
     ) -> Result<u64, HistoryError> {
-        // 先にファイルを手放す。行を先に更新すると、削除に失敗したときに
-        // 「wav_path が NULL なのにファイルは在る」= 孤児ができてしまう。
-        let released = match self.wav_path(id)? {
-            Some(path) => match remove_wav_files(&path) {
-                Ok(()) => true,
-                Err(e) => {
-                    log::warn!("再転写後の WAV を削除できません ({path}): {e}");
-                    false
-                }
-            },
-            None => true,
-        };
         let TranscriptionUpdate {
             raw_text,
             formatted_text,
@@ -360,29 +377,80 @@ impl HistoryStore {
             format_provider,
             format_skip_kind,
         } = update;
-        let conn = self.connect()?;
-        conn.execute(
-            "UPDATE sessions
-                SET raw_text = ?2, formatted_text = ?3, outcome = ?4,
-                    outcome_reason = ?5, stt_ms = ?6, format_ms = ?7,
-                    wav_path = CASE WHEN ?8 THEN NULL ELSE wav_path END,
-                    format_provider = ?9, format_skip_kind = ?10
-              WHERE id = ?1",
-            params![
-                id,
-                raw_text,
-                formatted_text,
-                outcome,
-                outcome_reason,
-                *stt_ms as i64,
-                *format_ms as i64,
-                released,
-                format_provider,
-                format_skip_kind
-            ],
-        )
-        .map(|n| n as u64)
-        .map_err(|e| HistoryError::Query(e.to_string()))
+        let updated = self
+            .connect()?
+            .execute(
+                "UPDATE sessions
+                    SET raw_text = ?2, formatted_text = ?3, outcome = ?4,
+                        outcome_reason = ?5, stt_ms = ?6, format_ms = ?7,
+                        format_provider = ?8, format_skip_kind = ?9
+                  WHERE id = ?1",
+                params![
+                    id,
+                    raw_text,
+                    formatted_text,
+                    outcome,
+                    outcome_reason,
+                    *stt_ms as i64,
+                    *format_ms as i64,
+                    format_provider,
+                    format_skip_kind
+                ],
+            )
+            .map_err(|e| HistoryError::Query(e.to_string()))? as u64;
+
+        if updated > 0 {
+            if let Err(e) = self.release_audio(id) {
+                log::warn!("再転写後の録音を手放せません (履歴 #{id}): {e}");
+            }
+        }
+        Ok(updated)
+    }
+
+    /// 行が持っている WAV を消し、消せたら `wav_path` を NULL にする。
+    ///
+    /// **テキストを書き終えた行にだけ使うこと。** 録音は戻らない。
+    fn release_audio(&self, id: i64) -> Result<(), HistoryError> {
+        let Some(path) = self.wav_path(id)? else {
+            return Ok(());
+        };
+        // 消せなければ `wav_path` を残す。外すと持ち主のいないファイルになる。
+        remove_wav_files(&path).map_err(HistoryError::Query)?;
+        self.connect()?
+            .execute(
+                "UPDATE sessions SET wav_path = NULL WHERE id = ?1",
+                params![id],
+            )
+            .map_err(|e| HistoryError::Query(e.to_string()))?;
+        Ok(())
+    }
+
+    /// テキストを回収済みなのに WAV を手放せていない行を片付ける。
+    ///
+    /// [`HistoryStore::update_transcription`] が途中で止まった分の続き。
+    /// 残すと、再転写ボタンが失敗し続けるうえ、保持期限でも消えない。
+    /// 戻り値は手放せた件数。消せないファイルは次の機会に回す。
+    pub fn release_transcribed_audio(&self) -> Result<usize, HistoryError> {
+        let ids = {
+            let conn = self.connect()?;
+            let mut stmt = conn
+                .prepare("SELECT id FROM sessions WHERE wav_path IS NOT NULL AND outcome <> ?1")
+                .map_err(|e| HistoryError::Query(e.to_string()))?;
+            let ids = stmt
+                .query_map(params![OUTCOME_UNTRANSCRIBED], |row| row.get::<_, i64>(0))
+                .map_err(|e| HistoryError::Query(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| HistoryError::Query(e.to_string()))?;
+            ids
+        };
+        let mut released = 0;
+        for id in ids {
+            match self.release_audio(id) {
+                Ok(()) => released += 1,
+                Err(e) => log::warn!("回収済みの録音を手放せません (履歴 #{id}): {e}"),
+            }
+        }
+        Ok(released)
     }
 
     /// 検索語を LIKE パターンへ変換する。
@@ -895,30 +963,35 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn schema_version(conn: &Connection) -> Result<i64, HistoryError> {
+    conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|e| HistoryError::Open(e.to_string()))
+}
+
 /// `PRAGMA user_version` 方式のマイグレーション。
 ///
-/// 版を 1 つずつ上げる形にしてあるので、将来 v2 を足すときは
-/// `if version < 2 { ... }` を追記するだけでよい。既存の DB は
+/// 版を 1 つずつ上げる形にしてあるので、将来 v4 を足すときは
+/// `if version < 4 { ... }` を追記するだけでよい。既存の DB は
 /// 自分の版から順に適用される。**版を下げる移行は用意しない**
 /// (古いアプリで新しい DB を開く運用を想定しない)。
+///
+/// # 全部を 1 つのトランザクションで行う
+///
+/// 列だけ足して版を上げる前に止まると、次に「列が既にある」で失敗し続ける。
+/// 途中で失敗したら丸ごと戻し、次の接続でやり直せるようにする。
+/// 版はロックを取ってから読む。画面とワーカーが同時に開いても、
+/// 後の方は移行済みの版を見て何もしない。
 fn migrate(conn: &Connection) -> Result<(), HistoryError> {
-    let version: i64 = conn
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(|e| HistoryError::Migrate(e.to_string()))?;
-
-    if version > SCHEMA_VERSION {
-        return Err(HistoryError::Migrate(format!(
-            "履歴データベースの版 ({version}) がこのアプリ ({SCHEMA_VERSION}) より新しいため開けません"
-        )));
-    }
-    if version == SCHEMA_VERSION {
+    let failed = |e: rusqlite::Error| HistoryError::Migrate(e.to_string());
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(failed)?;
+    let version = schema_version(&tx)?;
+    if version >= SCHEMA_VERSION {
         return Ok(());
     }
 
     if version < 1 {
-        conn.execute_batch(
-            "BEGIN;
-             CREATE TABLE IF NOT EXISTS sessions (
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sessions (
                  id              INTEGER PRIMARY KEY AUTOINCREMENT,
                  started_at_ms   INTEGER NOT NULL,
                  duration_ms     INTEGER NOT NULL,
@@ -939,10 +1012,9 @@ fn migrate(conn: &Connection) -> Result<(), HistoryError> {
                  ON sessions(started_at_ms DESC);
              -- 失敗 WAV の取り込みを冪等にする。
              CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_wav_path
-                 ON sessions(wav_path) WHERE wav_path IS NOT NULL;
-             COMMIT;",
+                 ON sessions(wav_path) WHERE wav_path IS NOT NULL;",
         )
-        .map_err(|e| HistoryError::Migrate(e.to_string()))?;
+        .map_err(failed)?;
     }
 
     if version < 2 {
@@ -950,34 +1022,37 @@ fn migrate(conn: &Connection) -> Result<(), HistoryError> {
         // ここに入っているのは利用者の発話そのもので、失えば戻らない。
         // 既存行の値は NULL のまま = 「記録していない」を表す
         // (`SessionDraft::style_profile` の doc)。
-        conn.execute_batch(
-            "BEGIN;
-             ALTER TABLE sessions ADD COLUMN style_profile TEXT;
-             COMMIT;",
-        )
-        .map_err(|e| HistoryError::Migrate(e.to_string()))?;
+        add_text_column(&tx, "style_profile").map_err(failed)?;
     }
 
     if version < 3 {
         // どの提供元が整形したかと、主を採らなかった理由の種類。
         // 既存行は NULL のまま = 「記録していない」
         // (`SessionDraft::format_provider` の doc)。
-        //
-        // 版の更新も同じトランザクションに入れる。列だけ足して落ちると、
-        // 次の起動で「列が既にある」と失敗し、履歴を開けなくなる。
-        conn.execute_batch(
-            "BEGIN;
-             ALTER TABLE sessions ADD COLUMN format_provider TEXT;
-             ALTER TABLE sessions ADD COLUMN format_skip_kind TEXT;
-             PRAGMA user_version = 3;
-             COMMIT;",
-        )
-        .map_err(|e| HistoryError::Migrate(e.to_string()))?;
+        add_text_column(&tx, "format_provider").map_err(failed)?;
+        add_text_column(&tx, "format_skip_kind").map_err(failed)?;
     }
 
-    conn.pragma_update(None, "user_version", SCHEMA_VERSION)
-        .map_err(|e| HistoryError::Migrate(e.to_string()))?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .map_err(failed)?;
+    tx.commit().map_err(failed)?;
     log::info!("履歴データベースを版 {SCHEMA_VERSION} へ初期化しました");
+    Ok(())
+}
+
+/// `sessions` に TEXT の列を足す。既にあれば何もしない。
+///
+/// 0.9.0 までは、版 2 への移行が列の追加と版の更新を別々に確定していた。
+/// その間で止まった DB は、版は古いのに列だけある。
+fn add_text_column(conn: &Connection, name: &str) -> rusqlite::Result<()> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('sessions') WHERE name = ?1)",
+        params![name],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        conn.execute_batch(&format!("ALTER TABLE sessions ADD COLUMN {name} TEXT"))?;
+    }
     Ok(())
 }
 
@@ -1652,6 +1727,108 @@ mod tests {
         assert_eq!(db.store.wav_path(id).expect("読める"), None);
     }
 
+    fn recovered() -> TranscriptionUpdate<'static> {
+        TranscriptionUpdate {
+            raw_text: "回収した生転写",
+            formatted_text: "回収したテキスト。",
+            outcome: OUTCOME_FORMATTED,
+            outcome_reason: None,
+            stt_ms: 1,
+            format_ms: 1,
+            format_provider: None,
+            format_skip_kind: None,
+        }
+    }
+
+    /// `condition` に当たる更新を失敗させる (ディスク不足やロックの代わり)。
+    fn refuse_updates(db: &TempDb, condition: &str) {
+        db.store
+            .connect()
+            .expect("開ける")
+            .execute_batch(&format!(
+                "CREATE TRIGGER refuse BEFORE UPDATE ON sessions WHEN {condition}
+                 BEGIN SELECT RAISE(ABORT, '書けない'); END;"
+            ))
+            .expect("仕込める");
+    }
+
+    fn allow_updates(db: &TempDb) {
+        db.store
+            .connect()
+            .expect("開ける")
+            .execute_batch("DROP TRIGGER refuse")
+            .expect("外せる");
+    }
+
+    #[test]
+    fn the_audio_survives_when_the_transcript_cannot_be_saved() {
+        let db = TempDb::new("retranscribe-refused");
+        let (id, wav) = seed_pending(&db, "refused");
+        refuse_updates(&db, "1");
+
+        db.store
+            .update_transcription(id, &recovered())
+            .expect_err("保存できない");
+        assert!(wav.exists(), "テキストも録音も残らない");
+        let row = db.store.get(id).expect("読める").expect("行");
+        assert_eq!(row.outcome, OUTCOME_UNTRANSCRIBED);
+        assert!(row.has_audio, "再転写をやり直せない");
+
+        // 書けるようになれば、同じ録音でやり直せる。
+        allow_updates(&db);
+        assert_eq!(
+            db.store.update_transcription(id, &recovered()).expect("書ける"),
+            1
+        );
+        assert!(!wav.exists());
+    }
+
+    /// ファイルを消した後で止まっても、次の準備で通常の行に収束する。
+    #[test]
+    fn an_unfinished_release_is_completed_later() {
+        let db = TempDb::new("release-unfinished");
+        let (id, wav) = seed_pending(&db, "unfinished");
+        let (pending, pending_wav) = seed_pending(&db, "still-pending");
+        refuse_updates(&db, "NEW.wav_path IS NULL");
+
+        assert_eq!(
+            db.store
+                .update_transcription(id, &recovered())
+                .expect("テキストは書けている"),
+            1
+        );
+        assert!(!wav.exists());
+        let row = db.store.get(id).expect("読める").expect("行");
+        assert_eq!(row.formatted_text.as_deref(), Some("回収したテキスト。"));
+        assert!(row.has_audio);
+
+        allow_updates(&db);
+        assert_eq!(db.store.release_transcribed_audio().expect("片付く"), 1);
+        assert_eq!(db.store.wav_path(id).expect("読める"), None);
+        // まだ転写していない録音には触れない。
+        assert!(pending_wav.exists());
+        assert!(db.store.wav_path(pending).expect("読める").is_some());
+    }
+
+    /// 消せないファイルは、行が持ち主のまま残る (孤児にしない)。
+    #[test]
+    fn a_file_that_cannot_be_removed_keeps_its_owner() {
+        let db = TempDb::new("release-stuck");
+        let (id, wav) = seed_pending(&db, "stuck");
+        // フォルダは remove_file で消せない。
+        std::fs::remove_file(&wav).expect("消せる");
+        std::fs::create_dir(&wav).expect("作れる");
+
+        assert_eq!(
+            db.store.update_transcription(id, &recovered()).expect("書ける"),
+            1
+        );
+        let row = db.store.get(id).expect("読める").expect("行");
+        assert_eq!(row.formatted_text.as_deref(), Some("回収したテキスト。"));
+        assert!(row.has_audio, "持ち主のいないファイルになった");
+        assert_eq!(db.store.release_transcribed_audio().expect("続ける"), 0);
+    }
+
     /// M-2 回帰: 再転写 → 保持期限 の順でテキストが失われないこと。
     ///
     /// 「期限で行が消える → 残った WAV が未転写として復活する」の
@@ -1912,6 +2089,98 @@ mod tests {
         assert_eq!(rows[0].format_skip_kind, None);
     }
 
+    /// 起動時の移行に失敗しても、次の操作が移行からやり直す。
+    #[test]
+    fn a_failed_migration_is_retried_by_the_next_operation() {
+        let db = TempDb::new("migrate-retry");
+        let conn = db.store.connect().expect("開ける");
+        // 版 2 の形に戻し、表の名前を変えて移行を失敗させる。
+        conn.execute_batch(
+            "ALTER TABLE sessions DROP COLUMN format_provider;
+             ALTER TABLE sessions DROP COLUMN format_skip_kind;
+             ALTER TABLE sessions RENAME TO hidden;
+             PRAGMA user_version = 2;",
+        )
+        .expect("仕込める");
+        let err = db.store.initialize().expect_err("移行できない");
+        assert!(matches!(err, HistoryError::Migrate(_)), "{err:?}");
+        assert_eq!(schema_version(&conn).expect("読める"), 2);
+
+        conn.execute_batch("ALTER TABLE hidden RENAME TO sessions")
+            .expect("戻せる");
+        drop(conn);
+        // `initialize` を呼び直さなくても保存できる。
+        let id = db.store.insert(&draft(1)).expect("保存できる");
+        assert!(db.store.get(id).expect("読める").is_some());
+    }
+
+    /// 0.9.0 までの移行が、列を足した後・版を上げる前に止まった DB。
+    #[test]
+    fn a_half_migrated_database_recovers() {
+        let db = TempDb::new("migrate-half");
+        let conn = db.store.connect().expect("開ける");
+        conn.execute_batch(
+            "ALTER TABLE sessions DROP COLUMN format_provider;
+             ALTER TABLE sessions DROP COLUMN format_skip_kind;
+             PRAGMA user_version = 1;",
+        )
+        .expect("仕込める");
+        drop(conn);
+
+        db.store.initialize().expect("style_profile を 2 度足さない");
+        db.store.insert(&draft(1)).expect("保存できる");
+    }
+
+    /// 途中で失敗した移行は丸ごと戻る。列だけ増えた状態を残さない。
+    #[test]
+    fn a_migration_that_fails_midway_leaves_nothing_behind() {
+        let db = TempDb::new("migrate-atomic");
+        let conn = db.store.connect().expect("開ける");
+        // 版 1 の列は足せるが、版 3 の列は上限 (2,000 列) で足せない表にする。
+        let filler: String = (0..1_999).map(|i| format!("c{i},")).collect();
+        conn.execute_batch(&format!(
+            "DROP TABLE sessions;
+             CREATE TABLE sessions ({}started_at_ms);
+             PRAGMA user_version = 1;",
+            filler.replacen("c0,", "", 1)
+        ))
+        .expect("仕込める");
+
+        db.store.initialize().expect_err("版 3 の列を足せない");
+        assert_eq!(schema_version(&conn).expect("読める"), 1);
+        let added: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info('sessions')
+                                 WHERE name = 'style_profile')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("読める");
+        assert!(!added, "版は古いまま、列だけが残った");
+    }
+
+    /// 画面とワーカーが同時に開いても、移行は 1 度だけ成功する。
+    #[test]
+    fn concurrent_operations_migrate_once() {
+        let db = TempDb::new("migrate-race");
+        let conn = db.store.connect().expect("開ける");
+        conn.execute_batch(
+            "ALTER TABLE sessions DROP COLUMN format_provider;
+             ALTER TABLE sessions DROP COLUMN format_skip_kind;
+             PRAGMA user_version = 2;",
+        )
+        .expect("仕込める");
+        drop(conn);
+
+        std::thread::scope(|scope| {
+            for i in 0..4 {
+                let store = &db.store;
+                scope.spawn(move || store.insert(&draft(i)).expect("保存できる"));
+            }
+        });
+        assert_eq!(db.store.count().expect("読める"), 4);
+    }
+
     /// 採用した提供元と、主を採らなかった理由の種類が往復すること。
     /// 一覧 (`search`) と 1 件 (`get`) の両方で確かめる (列の並びを共有しない)。
     #[test]
@@ -2005,5 +2274,11 @@ mod tests {
         let err = db.store.initialize().expect_err("拒否される");
         assert!(matches!(err, HistoryError::Migrate(_)), "{err:?}");
         assert!(err.to_string().contains("新しい"), "{err}");
+
+        // 旧版へ戻した人の保存と一覧は止めない。版にも触らない。
+        let id = db.store.insert(&draft(1)).expect("保存できる");
+        assert!(db.store.get(id).expect("読める").is_some());
+        let conn = db.store.connect().expect("開ける");
+        assert_eq!(schema_version(&conn).expect("読める"), SCHEMA_VERSION + 1);
     }
 }

@@ -288,6 +288,8 @@ struct AppState {
     finalize_rx: Receiver<WorkerJob>,
     /// 履歴 DB (R4)。
     history: HistoryStore,
+    /// 起動時の履歴の準備 ([`initialize_history`]) が済んだか。
+    history_ready: std::sync::atomic::AtomicBool,
     /// 再転写が進行中の履歴 ID。多重発火を弾く。
     retranscribing: Mutex<std::collections::HashSet<i64>>,
     /// レベル送出の世代。停止済みの録音のスレッドが凍った値を出し続けるのを防ぐ。
@@ -348,6 +350,7 @@ impl AppState {
                 config::dotenv_path().map(std::path::Path::to_path_buf),
             ),
             history: HistoryStore::new(db_path),
+            history_ready: std::sync::atomic::AtomicBool::new(false),
             retranscribing: Mutex::new(std::collections::HashSet::new()),
             level_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             http,
@@ -2284,6 +2287,7 @@ fn finalize_worker(app: AppHandle, rx: Receiver<WorkerJob>) {
             // 小窓は結果を少し見せてから自分で消える (overlay.ts 側)。
             // ここでは録音が続いていないことだけ確かめる。
         }
+        retry_history_setup(&app);
     }
     log::info!("ファイナライズワーカーを終了");
 }
@@ -3792,32 +3796,81 @@ fn emit_history_changed(app: &AppHandle) {
     }
 }
 
-/// 起動時の履歴セットアップ: スキーマ作成 → 期限切れ削除 → 失敗 WAV 取り込み。
+/// 起動時の履歴の準備。
 ///
-/// どれが失敗してもアプリは起動する (履歴は補助機能で、録音と注入が本体)。
+/// 失敗してもアプリは起動する (履歴は補助機能で、録音と注入が本体)。
+/// 済まなかった分は [`retry_history_setup`] が試し直す。
 fn initialize_history(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    if let Err(e) = state.history.initialize() {
+    if let Err(e) = try_history_setup(app) {
         log::error!("{e}");
         emit_error(app, &e.to_string());
+    }
+}
+
+/// 起動時に済まなかった履歴の準備を試し直す。済んでいれば何もしない。
+///
+/// 常駐アプリは何日も起動しっぱなしになる。起動した瞬間のロックや
+/// ディスク不足だけで、次の起動まで取り込みを止めない。
+/// 保存そのものは [`HistoryStore`] が接続のたびに移行を試すので、
+/// これを待たずに直る。
+///
+/// ワーカーから仕事の後に呼ぶ。貼り付けの前に挟むと、待たせてしまう。
+fn retry_history_setup(app: &AppHandle) {
+    let ready = &app.state::<AppState>().history_ready;
+    if ready.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
+    match try_history_setup(app) {
+        Ok(()) => {
+            log::info!("起動時に済まなかった履歴の準備が終わりました");
+            emit_history_changed(app);
+        }
+        // 起動時に一度知らせてある。録音のたびには騒がない。
+        Err(e) => log::warn!("履歴の準備をまだ終えられません: {e}"),
+    }
+}
 
+fn try_history_setup(app: &AppHandle) -> Result<(), history::HistoryError> {
+    let state = app.state::<AppState>();
     let cfg = state.config.snapshot();
-    enforce_retention(app, cfg.history_retention_days);
+    set_up_history(&state.history, &state.failed_dir, cfg.history_enabled)?;
+    state
+        .history_ready
+        .store(true, std::sync::atomic::Ordering::Relaxed);
 
-    if cfg.history_enabled {
-        match import_failed_recordings(&state.history, &state.failed_dir) {
+    enforce_retention(app, cfg.history_retention_days);
+    match state.history.count() {
+        Ok(n) => log::info!("履歴 {n} 件を保持しています"),
+        Err(e) => log::warn!("履歴の件数を取得できません: {e}"),
+    }
+    Ok(())
+}
+
+/// スキーマ作成 → 回収済みの録音の片付け → 失敗 WAV の取り込み。
+///
+/// 何度呼んでもよい。`Err` は DB を使えないときだけ
+/// (後の 2 つは失敗しても記録して続ける)。
+fn set_up_history(
+    history: &HistoryStore,
+    failed_dir: &std::path::Path,
+    import: bool,
+) -> Result<(), history::HistoryError> {
+    history.initialize()?;
+
+    match history.release_transcribed_audio() {
+        Ok(0) => {}
+        Ok(n) => log::info!("再転写を終えていた録音 {n} 件を片付けました"),
+        Err(e) => log::warn!("再転写を終えた録音の片付けに失敗: {e}"),
+    }
+
+    if import {
+        match import_failed_recordings(history, failed_dir) {
             Ok(0) => {}
             Ok(n) => log::info!("未転写の録音 {n} 件を履歴に取り込みました"),
             Err(e) => log::warn!("失敗録音の取り込みに失敗: {e}"),
         }
     }
-
-    match state.history.count() {
-        Ok(n) => log::info!("履歴 {n} 件を保持しています"),
-        Err(e) => log::warn!("履歴の件数を取得できません: {e}"),
-    }
+    Ok(())
 }
 
 /// `failed/` に残っている WAV を「未転写」行として履歴へ取り込む。
@@ -3974,7 +4027,13 @@ fn retranscribe(app: &AppHandle, id: i64) {
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    emit_background_error(app, &format!("再転写の結果を保存できません: {e}"));
+                    // 保存できなければ録音は消していない。もう一度試せる。
+                    emit_background_error(
+                        app,
+                        &format!(
+                            "再転写の結果を保存できません: {e}\n録音は残っているので、もう一度試せます"
+                        ),
+                    );
                     return;
                 }
             }
@@ -5326,6 +5385,29 @@ mod tests {
             "回収したテキストが失われた"
         );
         assert!(!rows[0].has_audio);
+
+        let _ = std::fs::remove_dir_all(&db_dir);
+        let _ = std::fs::remove_dir_all(&failed_dir);
+    }
+
+    /// 起動時に DB を開けなくても、後から準備をやり直せる。
+    #[test]
+    fn history_setup_can_be_retried_after_a_failed_start() {
+        let db_dir = temp_dir("late-setup-db");
+        let failed_dir = temp_dir("late-setup-wav");
+        save_failed_recording(&failed_dir, &sample_recording(), "失敗").expect("退避できる");
+        // DB の場所をフォルダで塞いで、開けなくする。
+        let db_path = db_dir.join("nox-voice.db");
+        std::fs::create_dir_all(&db_path).expect("作れる");
+        let store = HistoryStore::new(db_path.clone());
+        set_up_history(&store, &failed_dir, true).expect_err("開けない");
+
+        std::fs::remove_dir(&db_path).expect("空ける");
+        set_up_history(&store, &failed_dir, true).expect("やり直せる");
+        set_up_history(&store, &failed_dir, true).expect("何度呼んでもよい");
+        let rows = store.recent(10, None).expect("読める");
+        assert_eq!(rows.len(), 1, "飛ばした録音が 1 度だけ取り込まれる");
+        assert!(rows[0].has_audio);
 
         let _ = std::fs::remove_dir_all(&db_dir);
         let _ = std::fs::remove_dir_all(&failed_dir);
