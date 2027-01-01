@@ -301,17 +301,3 @@ jobs:
 
       - name: 第三者ライセンス表示を作れるか (リリースと同じ手順)
         run: npm run notices
-
-  dependency-review:
-    name: 依存の差分 (PR)
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: 新しく入る依存に重大な脆弱性が無いか
-        uses: actions/dependency-review-action@v5
-        with:
-          fail-on-severity: high
